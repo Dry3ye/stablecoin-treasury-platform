@@ -44,28 +44,31 @@ interface RawRpcReceipt {
   }>;
 }
 
-export class EdrEvmRpcAdapter implements EvmRpcAdapter {
-  constructor(private readonly chain: LocalEvmChain) {}
+export class JsonRpcEvmAdapter implements EvmRpcAdapter {
+  constructor(
+    private readonly invokeRpc: <T = unknown>(method: string, params?: readonly unknown[]) => Promise<T>,
+  ) {}
 
   public async getChainId(): Promise<ChainId> {
-    const hex = await this.chain.rpc<string>('eth_chainId');
+    const hex = await this.invokeRpc<string>('eth_chainId');
     return parseChainId(Number(BigInt(hex)));
   }
 
   public async getBlockNumber(): Promise<bigint> {
-    return this.chain.getBlockNumber();
+    const hex = await this.invokeRpc<string>('eth_blockNumber');
+    return BigInt(hex);
   }
 
   public async getTransactionCount(
     address: EvmAddress,
     blockTag: 'latest' | 'pending' = 'pending',
   ): Promise<bigint> {
-    const hex = await this.chain.rpc<string>('eth_getTransactionCount', [getAddress(address), blockTag]);
+    const hex = await this.invokeRpc<string>('eth_getTransactionCount', [getAddress(address), blockTag]);
     return BigInt(hex);
   }
 
   public async getFeeData(): Promise<{ readonly maxFeePerGas: bigint; readonly maxPriorityFeePerGas: bigint }> {
-    const block = await this.chain.rpc<{ baseFeePerGas?: string }>('eth_getBlockByNumber', ['latest', false]);
+    const block = await this.invokeRpc<{ baseFeePerGas?: string }>('eth_getBlockByNumber', ['latest', false]);
     const baseFee = block.baseFeePerGas ? BigInt(block.baseFeePerGas) : 1_000_000_000n;
     const priorityFee = 1_000_000_000n;
     return {
@@ -80,7 +83,7 @@ export class EdrEvmRpcAdapter implements EvmRpcAdapter {
     readonly data: HexBytes;
     readonly value: bigint;
   }): Promise<bigint> {
-    const hex = await this.chain.rpc<string>('eth_estimateGas', [
+    const hex = await this.invokeRpc<string>('eth_estimateGas', [
       {
         from: getAddress(tx.from),
         to: getAddress(tx.to),
@@ -93,9 +96,12 @@ export class EdrEvmRpcAdapter implements EvmRpcAdapter {
 
   public async sendRawTransaction(signedRawTx: HexBytes): Promise<TxHash> {
     try {
-      const hash = await this.chain.rpc<string>('eth_sendRawTransaction', [signedRawTx]);
+      const hash = await this.invokeRpc<string>('eth_sendRawTransaction', [signedRawTx]);
       return normalizeTxHash(hash);
     } catch (err) {
+      if (err instanceof BroadcastTimeoutError || err instanceof ExternalRpcError) {
+        throw err;
+      }
       throw new ExternalRpcError(
         `eth_sendRawTransaction failed: ${err instanceof Error ? err.message : String(err)}`,
         { retryable: false, cause: err },
@@ -104,7 +110,7 @@ export class EdrEvmRpcAdapter implements EvmRpcAdapter {
   }
 
   public async getTransactionByHash(txHash: TxHash): Promise<OnChainTransaction | null> {
-    const raw = await this.chain.rpc<RawRpcTx | null>('eth_getTransactionByHash', [txHash]);
+    const raw = await this.invokeRpc<RawRpcTx | null>('eth_getTransactionByHash', [txHash]);
     if (!raw) {
       return null;
     }
@@ -119,7 +125,7 @@ export class EdrEvmRpcAdapter implements EvmRpcAdapter {
   }
 
   public async getTransactionReceipt(txHash: TxHash): Promise<OnChainReceipt | null> {
-    const raw = await this.chain.rpc<RawRpcReceipt | null>('eth_getTransactionReceipt', [txHash]);
+    const raw = await this.invokeRpc<RawRpcReceipt | null>('eth_getTransactionReceipt', [txHash]);
     if (!raw) {
       return null;
     }
@@ -144,7 +150,7 @@ export class EdrEvmRpcAdapter implements EvmRpcAdapter {
       functionName: 'balanceOf',
       args: [getAddress(account)],
     });
-    const resultHex = await this.chain.rpc<Hex>('eth_call', [
+    const resultHex = await this.invokeRpc<Hex>('eth_call', [
       {
         to: getAddress(tokenAddress),
         data,
@@ -155,6 +161,46 @@ export class EdrEvmRpcAdapter implements EvmRpcAdapter {
       abi: ERC20_TRANSFER_ABI,
       functionName: 'balanceOf',
       data: resultHex,
+    });
+  }
+}
+
+export class EdrEvmRpcAdapter extends JsonRpcEvmAdapter {
+  constructor(chain: LocalEvmChain) {
+    super((method, params = []) => chain.rpc(method, params));
+  }
+}
+
+export class HttpJsonRpcEvmAdapter extends JsonRpcEvmAdapter {
+  constructor(rpcUrl: string) {
+    let nextId = 1;
+    super(async <T = unknown>(method: string, params: readonly unknown[] = []): Promise<T> => {
+      const response = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: nextId++,
+          method,
+          params: [...params],
+        }),
+      });
+      if (!response.ok) {
+        throw new ExternalRpcError(`JSON-RPC HTTP ${response.status} from ${rpcUrl}`, {
+          retryable: response.status >= 500,
+        });
+      }
+      const parsed = (await response.json()) as {
+        result?: T;
+        error?: { code: number; message: string };
+      };
+      if (parsed.error) {
+        throw new ExternalRpcError(
+          `JSON-RPC error (${parsed.error.code}): ${parsed.error.message}`,
+          { retryable: false },
+        );
+      }
+      return parsed.result as T;
     });
   }
 }

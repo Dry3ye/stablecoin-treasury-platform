@@ -119,6 +119,20 @@ function isDebitNormal(accountType: LedgerAccountType): boolean {
   return accountType === 'asset' || accountType === 'expense' || accountType === 'clearing';
 }
 
+function canonicalLinesForDigest(
+  lines: ReadonlyArray<{ accountId: string; side: string; amount: bigint }>,
+) {
+  return lines
+    .map((l) => ({
+      accountId: l.accountId,
+      side: l.side,
+      amount: l.amount.toString(),
+    }))
+    .sort((a, b) =>
+      `${a.accountId}:${a.side}:${a.amount}`.localeCompare(`${b.accountId}:${b.side}:${b.amount}`),
+    );
+}
+
 export class LedgerService {
   constructor(private readonly db: DatabaseClient) {}
 
@@ -254,11 +268,7 @@ export class LedgerService {
       referenceType: normalized.referenceType,
       referenceId: normalized.referenceId,
       reversesEntryId: normalized.reversesEntryId,
-      lines: normalized.lines.map((l) => ({
-        accountId: l.accountId,
-        side: l.side,
-        amount: l.amount.toString(),
-      })),
+      lines: canonicalLinesForDigest(normalized.lines),
     });
 
     return this.withTx(tx, async (exec) => {
@@ -277,11 +287,7 @@ export class LedgerService {
           referenceType: existing.referenceType,
           referenceId: existing.referenceId,
           reversesEntryId: existing.reversesEntryId,
-          lines: existing.lines.map((l) => ({
-            accountId: l.accountId,
-            side: l.side,
-            amount: l.amount.toString(),
-          })),
+          lines: canonicalLinesForDigest(existing.lines),
         });
         if (existingDigest !== entryDigest) {
           throw new IdempotencyConflictError(

@@ -1,8 +1,19 @@
+import { encodeFunctionData, getAddress, keccak256 } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { EvmAddress, EvmRpcAdapter } from '@stp/contracts';
+import {
+  SignerBoundaryError,
+  normalizeHexBytes,
+  normalizeTxHash,
+  type EvmAddress,
+  type EvmRpcAdapter,
+  type ExternalSignerAdapter,
+  type SignTransactionRequest,
+} from '@stp/contracts';
 import {
   AuthService,
   BroadcastRecoveryService,
+  ERC20_TRANSFER_ABI,
   EdrEvmRpcAdapter,
   LedgerService,
   LocalEvmChain,
@@ -46,6 +57,7 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
   async function setupPhase2Stack(options: {
     autoMine?: boolean;
     finalityConfirmations?: number;
+    signerOverride?: ExternalSignerAdapter;
     rpcOverride?: (base: EdrEvmRpcAdapter) => EvmRpcAdapter;
     broadcasterHooks?: Partial<ConstructorParameters<typeof PaymentBroadcaster>[0]>;
   } = {}) {
@@ -71,7 +83,7 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
 
     const baseRpc = new EdrEvmRpcAdapter(chain);
     const rpc: EvmRpcAdapter = options.rpcOverride ? options.rpcOverride(baseRpc) : baseRpc;
-    const signer = new LocalTestExternalSigner({ signer_1: TREASURY_KEY });
+    const signer = options.signerOverride ?? new LocalTestExternalSigner({ signer_1: TREASURY_KEY });
 
     const authService = new AuthService(db);
     const paymentService = new PaymentIntentService(db);
@@ -175,6 +187,7 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
       wallet,
       accounts,
       rpc,
+      signer,
       authService,
       paymentService,
       ledgerService,
@@ -842,5 +855,301 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
     const outbox = await env.paymentService.listOutboxEvents('tenant_alpha', jobId);
     expect(outbox.some((e) => e.eventType === 'worker_job.dead_lettered')).toBe(true);
     failGetTxCount = false;
+  });
+
+  it('completes 12+ confirmation reconciliation polls without exhausting retry attempts', async () => {
+    const env = await setupPhase2Stack({ autoMine: false, finalityConfirmations: 12 });
+
+    const c = await jsonFetch(`${env.api.baseUrl}/v1/payment-intents`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.creator}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-12-polls-c',
+      },
+      body: JSON.stringify({
+        walletId: env.wallet.id,
+        chainId: 31337,
+        tokenAddress: env.tokenAddress,
+        recipient: RECIPIENT_A,
+        amount: '30000000',
+        feePolicy: { maxFeePerGasWei: '20000000000', maxPriorityFeePerGasWei: '2000000000', gasLimit: '120000' },
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    });
+    const intent = c.body.data.intent;
+    await jsonFetch(`${env.api.baseUrl}/v1/payment-intents/${intent.id}/approve`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.approver}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-12-polls-a',
+      },
+      body: JSON.stringify({ expectedPayloadDigest: intent.payloadDigest, expectedVersion: intent.version }),
+    });
+    await jsonFetch(`${env.api.baseUrl}/v1/payment-intents/${intent.id}/submit`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.submitter}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-12-polls-s',
+      },
+      body: '{}',
+    });
+
+    const worker = new TreasuryWorker({
+      queue: env.jobQueue,
+      paymentService: env.paymentService,
+      broadcaster: env.broadcaster,
+      recovery: env.recovery,
+      reconcilePollDelayMs: 0,
+    });
+
+    expect((await worker.processOnce()).outcome).toBe('submission_completed');
+
+    // Poll while pending in mempool + 11 individual block confirmations (12 polls > maxAttempts=3)
+    const mempoolPoll = await worker.processOnce();
+    expect(mempoolPoll.outcome).toBe('reconcile_rescheduled');
+    expect(mempoolPoll.job?.pollCount).toBe(1);
+    expect(mempoolPoll.job?.attemptCount).toBe(0);
+
+    for (let i = 1; i <= 11; i++) {
+      await env.chain.mineBlocks(1);
+      const tick = await worker.processOnce();
+      expect(tick.outcome).toBe('reconcile_rescheduled');
+      expect(tick.job?.pollCount).toBe(i + 1);
+      expect(tick.job?.attemptCount).toBe(0);
+    }
+
+    await env.chain.mineBlocks(1);
+    const finTick = await worker.processOnce();
+    expect(finTick.outcome).toBe('reconcile_terminal');
+    expect((await env.paymentService.getPaymentIntent('tenant_alpha', intent.id)).status).toBe('finalized');
+    expect(await env.rpc.readErc20Balance(env.tokenAddress, RECIPIENT_A)).toBe(30_000_000n);
+  });
+
+  it('rejects incorrect signer responses via independent raw signed transaction validation', async () => {
+    const treasuryAccount = privateKeyToAccount(TREASURY_KEY);
+    let sendCalls = 0;
+    const tamperedSigner: ExternalSignerAdapter = {
+      getSignerAddress: async () => TREASURY_ADDRESS,
+      async signTransaction(req: SignTransactionRequest) {
+        const badCalldata = normalizeHexBytes(
+          encodeFunctionData({
+            abi: ERC20_TRANSFER_ABI,
+            functionName: 'transfer',
+            args: [getAddress(RECIPIENT_B), req.maxFeePerGas === 0n ? 0n : 50_000_000n],
+          }),
+        );
+        const raw = await treasuryAccount.signTransaction({
+          type: 'eip1559',
+          chainId: req.chainId,
+          nonce: Number(req.nonce),
+          to: getAddress(req.to),
+          value: req.value,
+          data: badCalldata,
+          gas: req.gasLimit,
+          maxFeePerGas: req.maxFeePerGas,
+          maxPriorityFeePerGas: req.maxPriorityFeePerGas,
+        });
+        return {
+          signerKeyId: req.signerKeyId,
+          signerAddress: req.signerAddress,
+          chainId: req.chainId,
+          nonce: req.nonce,
+          transactionHash: normalizeTxHash(keccak256(raw)),
+          signedRawTransaction: normalizeHexBytes(raw),
+          signedAt: new Date().toISOString(),
+        };
+      },
+    };
+
+    const env = await setupPhase2Stack({
+      signerOverride: tamperedSigner,
+      rpcOverride: (base) => ({
+        getChainId: () => base.getChainId(),
+        getBlockNumber: () => base.getBlockNumber(),
+        getTransactionCount: (a, t) => base.getTransactionCount(a, t),
+        getFeeData: () => base.getFeeData(),
+        estimateGas: (tx) => base.estimateGas(tx),
+        sendRawTransaction: async (raw) => {
+          sendCalls += 1;
+          return base.sendRawTransaction(raw);
+        },
+        getTransactionByHash: (h) => base.getTransactionByHash(h),
+        getTransactionReceipt: (h) => base.getTransactionReceipt(h),
+        readErc20Balance: (t, o) => base.readErc20Balance(t, o),
+      }),
+    });
+
+    const c = await jsonFetch(`${env.api.baseUrl}/v1/payment-intents`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.creator}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-bad-signer-c',
+      },
+      body: JSON.stringify({
+        walletId: env.wallet.id,
+        chainId: 31337,
+        tokenAddress: env.tokenAddress,
+        recipient: RECIPIENT_A,
+        amount: '15000000',
+        feePolicy: { maxFeePerGasWei: '20000000000', maxPriorityFeePerGasWei: '2000000000', gasLimit: '120000' },
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    });
+    const intent = c.body.data.intent;
+    await jsonFetch(`${env.api.baseUrl}/v1/payment-intents/${intent.id}/approve`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.approver}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-bad-signer-a',
+      },
+      body: JSON.stringify({ expectedPayloadDigest: intent.payloadDigest, expectedVersion: intent.version }),
+    });
+    const s = await jsonFetch(`${env.api.baseUrl}/v1/payment-intents/${intent.id}/submit`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.submitter}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-bad-signer-s',
+      },
+      body: '{}',
+    });
+
+    const worker = new TreasuryWorker({
+      queue: env.jobQueue,
+      paymentService: env.paymentService,
+      broadcaster: env.broadcaster,
+      recovery: env.recovery,
+    });
+    const tick = await worker.processOnce();
+    expect(tick.outcome).toBe('dead_lettered');
+    const deadJob = await env.jobQueue.getJobById('tenant_alpha', s.body.data.job.id);
+    expect(deadJob?.lastErrorCode).toBe('SIGNER_BOUNDARY_ERROR');
+    expect(sendCalls).toBe(0);
+    expect(await env.broadcaster.listSigningRequests('tenant_alpha', intent.id)).toHaveLength(0);
+    expect(await env.rpc.readErc20Balance(env.tokenAddress, RECIPIENT_B)).toBe(0n);
+
+    await expect(
+      env.broadcaster.submitPaymentIntent({
+        tenantId: 'tenant_alpha',
+        paymentIntentId: intent.id,
+        resumeCrashed: true,
+      }),
+    ).rejects.toThrow(SignerBoundaryError);
+  });
+
+  it('fences stalled worker upon lease expiry while second active worker completes the payment cleanly', async () => {
+    let releaseStall!: () => void;
+    const stallGate = new Promise<void>((res) => {
+      releaseStall = res;
+    });
+    let enteredStall!: () => void;
+    const inStall = new Promise<void>((res) => {
+      enteredStall = res;
+    });
+
+    const env = await setupPhase2Stack({
+      autoMine: true,
+      finalityConfirmations: 1,
+      broadcasterHooks: {
+        beforeBroadcastHook: async () => {
+          enteredStall();
+          await stallGate;
+        },
+      },
+    });
+
+    const c = await jsonFetch(`${env.api.baseUrl}/v1/payment-intents`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.creator}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-lease-exp-c',
+      },
+      body: JSON.stringify({
+        walletId: env.wallet.id,
+        chainId: 31337,
+        tokenAddress: env.tokenAddress,
+        recipient: RECIPIENT_A,
+        amount: '18000000',
+        feePolicy: { maxFeePerGasWei: '20000000000', maxPriorityFeePerGasWei: '2000000000', gasLimit: '120000' },
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      }),
+    });
+    const intent = c.body.data.intent;
+    await jsonFetch(`${env.api.baseUrl}/v1/payment-intents/${intent.id}/approve`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.approver}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-lease-exp-a',
+      },
+      body: JSON.stringify({ expectedPayloadDigest: intent.payloadDigest, expectedVersion: intent.version }),
+    });
+    const s = await jsonFetch(`${env.api.baseUrl}/v1/payment-intents/${intent.id}/submit`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.tokens.submitter}`,
+        'content-type': 'application/json',
+        'idempotency-key': 'pglite-lease-exp-s',
+      },
+      body: '{}',
+    });
+
+    const workerA = new TreasuryWorker({
+      workerId: 'pglite_worker_stalled',
+      queue: env.jobQueue,
+      paymentService: env.paymentService,
+      broadcaster: env.broadcaster,
+      recovery: env.recovery,
+      leaseDurationMs: 75,
+      enableLeaseHeartbeat: false,
+    });
+
+    // Worker B uses a clean broadcaster without Worker A's stall hook
+    const cleanBroadcaster = new PaymentBroadcaster({
+      db: env.db,
+      paymentService: env.paymentService,
+      nonceCoordinator: new NonceCoordinator(),
+      signer: env.signer,
+      rpc: env.rpc,
+    });
+    const workerB = new TreasuryWorker({
+      workerId: 'pglite_worker_active',
+      queue: env.jobQueue,
+      paymentService: env.paymentService,
+      broadcaster: cleanBroadcaster,
+      recovery: env.recovery,
+      leaseDurationMs: 250,
+      pollIntervalMs: 10,
+      reconcilePollDelayMs: 10,
+    });
+
+    const workerAPromise = workerA.processOnce();
+    await inStall;
+    workerB.start();
+
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      const pi = await env.paymentService.getPaymentIntent('tenant_alpha', intent.id);
+      if (pi.status === 'finalized') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    releaseStall();
+    const resA = await workerAPromise;
+    await workerB.stop();
+
+    expect(resA.outcome).toBe('fenced');
+    const finalJob = await env.jobQueue.getJobById('tenant_alpha', s.body.data.job.id);
+    expect(finalJob?.status).toBe('completed');
+    expect(finalJob?.claimedBy).toBe('pglite_worker_active');
+    expect(finalJob?.leaseEpoch).toBe(2);
+    expect(await env.broadcaster.listBroadcastAttempts('tenant_alpha', intent.id)).toHaveLength(1);
+    expect(await env.rpc.readErc20Balance(env.tokenAddress, RECIPIENT_A)).toBe(18_000_000n);
   });
 });

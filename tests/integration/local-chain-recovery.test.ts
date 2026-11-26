@@ -687,10 +687,13 @@ describe('Local EVM chain orchestration, duplicate submission, and broadcast-tim
       ),
     ]);
 
+    await h.chain.setAutoMine(false);
     const [subA, subB] = await Promise.all([
       h.broadcaster.submitPaymentIntent({ tenantId: FIXTURE.actors.tenantId, paymentIntentId: intentA.id }),
       h.broadcaster.submitPaymentIntent({ tenantId: FIXTURE.actors.tenantId, paymentIntentId: intentB.id }),
     ]);
+    await h.chain.mineBlocks(1);
+    await h.chain.setAutoMine(true);
 
     expect(subA.disposition).toBe('submitted');
     expect(subB.disposition).toBe('submitted');
