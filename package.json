@@ -13,12 +13,16 @@
     "build:contracts": "tsx scripts/compile-contracts.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "evidence:phase1": "tsx scripts/run-phase1-evidence.ts"
+    "test:pglite": "vitest run tests/integration",
+    "test:postgres": "vitest run tests/postgres",
+    "evidence:phase1": "tsx scripts/run-phase1-evidence.ts",
+    "evidence:phase1:postgres": "tsx scripts/run-phase1-evidence.ts --postgres"
   },
   "devDependencies": {
     "@nomicfoundation/edr": "0.26.0",
     "@types/node": "22.20.7",
     "@types/pg": "8.23.1",
+    "embedded-postgres": "16.16.0-beta.19",
     "solc": "0.8.39",
     "tsx": "4.23.15",
     "typescript": "5.9.3",

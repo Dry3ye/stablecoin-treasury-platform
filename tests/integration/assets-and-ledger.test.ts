@@ -30,6 +30,10 @@ describe('Asset-safe integer amounts & balanced double-entry ledger', () => {
     const db = await PgliteDatabaseClient.create();
     openDbs.push(db);
     await runMigrations(db);
+    await db.query(
+      `INSERT INTO wallets (id, tenant_id, label, address, signer_key_id)
+       VALUES ('wal_1', 'tenant_1', 'Test Treasury Wallet', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'key_test_1')`,
+    );
     return { db, ledger: new LedgerService(db) };
   }
 

@@ -42,7 +42,9 @@ Scheduled for Phases 2–4 in `docs/DESIGN_BRIEF.md`:
 - `packages/contracts/`: shared Zod schemas, domain error types, asset/amount primitives, canonical digests, state machine rules, and adapter interfaces.
 - `packages/treasury/`: PostgreSQL schema/migrations (`PGlite` and `pg`), ledger service, payment intent service, nonce coordinator, local external signer, local EVM harness, broadcaster, and broadcast-timeout recovery service.
 - `tests/fixtures/`: versioned synthetic evaluation fixtures (`phase1-scenarios.v1.json`).
-- `tests/integration/`: Vitest integration suites covering ledger/DB invariants, state machine/approvals, and local EVM duplicate-submission/timeout/reorg recovery.
+- `tests/integration/`: Vitest integration suites on `PGlite` covering ledger/DB invariants, state machine/approvals, and local EVM duplicate-submission/timeout/reorg recovery.
+- `tests/postgres/`: Vitest suites on native `PostgreSQL 16` (`DATABASE_URL` or `embedded-postgres`) covering multi-connection concurrency, raw SQL constraint verification, 4-stage crash recovery, replacement races, and reorg reinclusion.
+- `.github/workflows/ci.yml`: CI pipeline running typecheck, `PGlite` tests, real `postgres:16-alpine` tests, and deterministic Phase 1 evidence runs on both databases.
 - `scripts/`: `compile-contracts.ts` (`solc 0.8.39`) and `run-phase1-evidence.ts` (reproducible Phase 1 fixture evaluation report).
 - `docs/DESIGN_BRIEF.md`: product scope, architecture, domain model, invariants, evaluation, delivery phases and open decisions.
 - `docs/decisions/`: numbered architecture decisions (`0001`–`0005`).
@@ -54,13 +56,16 @@ Requires Node.js `>= 22` and npm. No external PostgreSQL or blockchain node is n
 
 ```bash
 npm install
-npm run build:contracts   # optional: recompiles contracts/MockUSDC.sol via solc 0.8.39
-npm run typecheck         # strict TypeScript check across workspaces, tests, and scripts
-npm test                  # runs all 14 integration tests across 3 suites
-npm run evidence:phase1   # runs versioned fixture suite and outputs structured JSON report
+npm run build:contracts         # optional: recompiles contracts/MockUSDC.sol via solc 0.8.39
+npm run typecheck               # strict TypeScript check across workspaces, tests, and scripts
+npm test                        # runs both PGlite (14 tests) and real PostgreSQL 16 (6 tests) suites
+npm run test:pglite             # runs PGlite integration suite only
+npm run test:postgres           # runs real PostgreSQL 16 suite (DATABASE_URL or embedded-postgres)
+npm run evidence:phase1         # runs versioned fixture suite on PGlite and outputs JSON report
+npm run evidence:phase1:postgres # runs versioned fixture suite on real PostgreSQL 16
 ```
 
-To target an external PostgreSQL instance instead of `PGlite`, construct `PgDatabaseClient(process.env.DATABASE_URL)` from `@stp/treasury` and run `runMigrations(db)` (no HTTP server or CLI daemon uses `DATABASE_URL` yet).
+To target an external PostgreSQL instance (as in CI), set `DATABASE_URL` before running `npm run test:postgres` or `npm run evidence:phase1:postgres` (no HTTP server or CLI daemon uses `DATABASE_URL` yet).
 
 ## Commercial hypothesis
 
