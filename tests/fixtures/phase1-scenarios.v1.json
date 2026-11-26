@@ -1,0 +1,84 @@
+{
+  "fixtureVersion": "1.0.0",
+  "description": "Synthetic deterministic Phase 1 evaluation fixtures for chainId 31337 + 6-decimal MockUSDC",
+  "chainId": 31337,
+  "token": {
+    "symbol": "MUSDC",
+    "name": "Mock USD Coin",
+    "decimals": 6,
+    "finalityConfirmations": 3
+  },
+  "initialTreasurySupplyBaseUnits": "1000000000",
+  "defaultFeePolicy": {
+    "maxFeePerGasWei": "4000000000",
+    "maxPriorityFeePerGasWei": "1000000000",
+    "gasLimit": "120000"
+  },
+  "actors": {
+    "tenantId": "tenant_phase1_eval",
+    "operatorId": "operator_alice",
+    "approverId": "approver_bob",
+    "treasuryAddress": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+    "signerKeyId": "local-test-key-1",
+    "recipientA": "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc",
+    "recipientB": "0x90f79bf6eb2c4f870365e785982e1f101e93b906"
+  },
+  "scenarios": [
+    {
+      "id": "scn_01_happy_path_finality",
+      "description": "Approved payment transfers 125.500000 MUSDC, tracks provisional vs finalized balances, and reconciles cleanly",
+      "amountDisplay": "125.50",
+      "expectedAmountBaseUnits": "125500000",
+      "recipientKey": "recipientA",
+      "expectedFinalStatus": "finalized",
+      "expectedTransfersCount": 1
+    },
+    {
+      "id": "scn_02_duplicate_submit_concurrency",
+      "description": "Three concurrent submitPaymentIntent calls produce one signing request, one nonce lease, and one on-chain transfer",
+      "amountDisplay": "42.25",
+      "expectedAmountBaseUnits": "42250000",
+      "recipientKey": "recipientB",
+      "expectedFinalStatus": "finalized",
+      "expectedTransfersCount": 1
+    },
+    {
+      "id": "scn_03_timeout_after_rpc_accept",
+      "description": "Broadcast timeout after node accepts tx transitions to unknown and reconciles without duplicate transfer",
+      "amountDisplay": "75.00",
+      "expectedAmountBaseUnits": "75000000",
+      "recipientKey": "recipientA",
+      "faultMode": "timeout_after_accept",
+      "expectedFinalStatus": "finalized",
+      "expectedTransfersCount": 1
+    },
+    {
+      "id": "scn_04_timeout_before_rpc_accept",
+      "description": "Broadcast timeout before node accepts tx verifies missing txHash and safely rebroadcasts exact signed tx",
+      "amountDisplay": "18.125",
+      "expectedAmountBaseUnits": "18125000",
+      "recipientKey": "recipientB",
+      "faultMode": "timeout_before_accept",
+      "expectedFinalStatus": "finalized",
+      "expectedTransfersCount": 1
+    },
+    {
+      "id": "scn_05_same_nonce_replacement",
+      "description": "Stuck pending tx receives fee-bumped replacement sharing the single leased nonce and intent",
+      "amountDisplay": "10.00",
+      "expectedAmountBaseUnits": "10000000",
+      "recipientKey": "recipientA",
+      "expectedFinalStatus": "finalized",
+      "expectedTransfersCount": 1
+    },
+    {
+      "id": "scn_06_insufficient_balance_revert",
+      "description": "Transfer exceeding on-chain MockUSDC supply reverts on-chain and reconciles to failed without corrupting ledger",
+      "amountDisplay": "5000.00",
+      "expectedAmountBaseUnits": "5000000000",
+      "recipientKey": "recipientA",
+      "expectedFinalStatus": "failed",
+      "expectedTransfersCount": 0
+    }
+  ]
+}
