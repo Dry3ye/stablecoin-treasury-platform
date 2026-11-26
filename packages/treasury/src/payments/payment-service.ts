@@ -4,6 +4,7 @@ import {
   ApprovePaymentIntentInputSchema,
   ConcurrencyConflictError,
   CreatePaymentIntentInputSchema,
+  IdempotencyConflictError,
   MutatePaymentIntentInputSchema,
   PaymentIntentNotFoundError,
   RegisterSupportedAssetInputSchema,
@@ -300,6 +301,7 @@ export class PaymentIntentService {
     const parsed = CreatePaymentIntentInputSchema.parse(rawInput);
     const expiresAtIso = new Date(parsed.expiresAt).toISOString();
 
+    const autoSubmitForApproval = parsed.autoSubmitForApproval ?? false;
     const requestDigest = computeRequestDigest({
       tenantId: parsed.tenantId,
       walletId: parsed.walletId,
@@ -310,6 +312,7 @@ export class PaymentIntentService {
       feePolicy: serializeFeePolicy(parsed.feePolicy),
       expiresAt: expiresAtIso,
       createdBy: parsed.createdBy,
+      ...(autoSubmitForApproval ? { autoSubmitForApproval: true } : {}),
     });
 
     const payloadDigest = computeApprovalPayloadDigest({
@@ -361,11 +364,21 @@ export class PaymentIntentService {
         return { intent: existingIntent, created: false };
       }
 
+      if (autoSubmitForApproval && this.nowFn().getTime() >= new Date(expiresAtIso).getTime()) {
+        throw new ApprovalPolicyError(
+          `PaymentIntent ${candidateId} expires at ${expiresAtIso} and cannot be submitted for approval`,
+          { expiresAt: expiresAtIso },
+        );
+      }
+
+      const initialStatus: PaymentStatus = autoSubmitForApproval ? 'pending_approval' : 'draft';
+      const initialVersion = autoSubmitForApproval ? 2 : 1;
+
       const inserted = await tx.query<PaymentIntentRow>(
         `INSERT INTO payment_intents (
           id, tenant_id, wallet_id, chain_id, token_address, recipient, amount,
-          fee_policy, expires_at, status, payload_digest, created_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, 'draft', $10, $11)
+          fee_policy, expires_at, status, payload_digest, created_by, version
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13)
         RETURNING *`,
         [
           candidateId,
@@ -377,8 +390,10 @@ export class PaymentIntentService {
           parsed.amount.toString(),
           JSON.stringify(serializeFeePolicy(parsed.feePolicy)),
           expiresAtIso,
+          initialStatus,
           payloadDigest,
           parsed.createdBy,
+          initialVersion,
         ],
       );
       const intentRow = inserted.rows[0];
@@ -393,6 +408,21 @@ export class PaymentIntentService {
         amount: parsed.amount.toString(),
         payloadDigest,
       });
+
+      if (autoSubmitForApproval) {
+        await this.appendOutboxEvent(
+          tx,
+          parsed.tenantId,
+          'payment_intent',
+          candidateId,
+          'payment_intent.pending_approval',
+          {
+            paymentIntentId: candidateId,
+            payloadDigest,
+            version: initialVersion,
+          },
+        );
+      }
 
       return { intent: mapPaymentIntentRow(intentRow), created: true };
     });
@@ -585,11 +615,64 @@ export class PaymentIntentService {
   public async approvePaymentIntent(rawInput: ApprovePaymentIntentInput): Promise<{
     intent: PaymentIntent;
     approval: Approval;
+    replayed: boolean;
   }> {
     const parsed = ApprovePaymentIntentInputSchema.parse(rawInput);
     let expiredFailure: ApprovalPolicyError | null = null;
 
+    const approvalDigest = computeRequestDigest({
+      tenantId: parsed.tenantId,
+      paymentIntentId: parsed.paymentIntentId,
+      approverId: parsed.approverId,
+      expectedPayloadDigest: parsed.expectedPayloadDigest,
+      expectedVersion: parsed.expectedVersion,
+    });
+
     const result = await this.db.transaction(async (tx) => {
+      const approvalId = `apr_${randomUUID()}`;
+      if (parsed.idempotencyKey !== undefined) {
+        const scope = `approve_payment_intent:${parsed.paymentIntentId}`;
+        const idemInsert = await tx.query<{ resource_id: string }>(
+          `INSERT INTO idempotency_keys (tenant_id, scope, idempotency_key, request_digest, resource_id)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (tenant_id, scope, idempotency_key) DO NOTHING
+           RETURNING resource_id`,
+          [parsed.tenantId, scope, parsed.idempotencyKey, approvalDigest, approvalId],
+        );
+
+        if (idemInsert.rowCount === 0) {
+          const existingIdem = await tx.query<{ request_digest: string; resource_id: string }>(
+            `SELECT request_digest, resource_id FROM idempotency_keys
+             WHERE tenant_id = $1 AND scope = $2 AND idempotency_key = $3
+             FOR UPDATE`,
+            [parsed.tenantId, scope, parsed.idempotencyKey],
+          );
+          const row = existingIdem.rows[0];
+          if (!row) {
+            throw new Error('Idempotency key conflict resolution failed to find approval record');
+          }
+          if (row.request_digest !== approvalDigest) {
+            throw new IdempotencyConflictError(
+              `Idempotency key '${parsed.idempotencyKey}' cannot be reused with a different approval payload`,
+              { idempotencyKey: parsed.idempotencyKey },
+            );
+          }
+          const existingIntent = await this.getPaymentIntent(parsed.tenantId, parsed.paymentIntentId, tx);
+          const aprRes = await tx.query<ApprovalRow>(
+            `SELECT * FROM approvals WHERE tenant_id = $1 AND id = $2`,
+            [parsed.tenantId, row.resource_id],
+          );
+          if (!aprRes.rows[0]) {
+            throw new Error(`Approval ${row.resource_id} missing for idempotent replay`);
+          }
+          return {
+            intent: existingIntent,
+            approval: mapApprovalRow(aprRes.rows[0]),
+            replayed: true,
+          };
+        }
+      }
+
       const current = await this.lockIntentForUpdate(
         tx,
         parsed.tenantId,
@@ -627,7 +710,6 @@ export class PaymentIntentService {
         );
       }
 
-      const approvalId = `apr_${randomUUID()}`;
       const approvalInsert = await tx.query<ApprovalRow>(
         `INSERT INTO approvals (id, tenant_id, payment_intent_id, approver_id, decision, payload_digest)
          VALUES ($1, $2, $3, $4, 'approved', $5)
@@ -670,6 +752,7 @@ export class PaymentIntentService {
       return {
         intent: mapPaymentIntentRow(intentRow),
         approval: mapApprovalRow(approvalRow),
+        replayed: false,
       };
     });
 
@@ -688,8 +771,43 @@ export class PaymentIntentService {
     actorId: string;
     reason: string;
     expectedVersion: number;
+    idempotencyKey?: string;
   }): Promise<PaymentIntent> {
+    const rejectDigest = computeRequestDigest({
+      tenantId: params.tenantId,
+      paymentIntentId: params.paymentIntentId,
+      actorId: params.actorId,
+      reason: params.reason,
+      expectedVersion: params.expectedVersion,
+    });
+
     return this.db.transaction(async (tx) => {
+      if (params.idempotencyKey !== undefined) {
+        const scope = `reject_payment_intent:${params.paymentIntentId}`;
+        const idemInsert = await tx.query<{ resource_id: string }>(
+          `INSERT INTO idempotency_keys (tenant_id, scope, idempotency_key, request_digest, resource_id)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (tenant_id, scope, idempotency_key) DO NOTHING
+           RETURNING resource_id`,
+          [params.tenantId, scope, params.idempotencyKey, rejectDigest, params.paymentIntentId],
+        );
+        if (idemInsert.rowCount === 0) {
+          const existingIdem = await tx.query<{ request_digest: string }>(
+            `SELECT request_digest FROM idempotency_keys
+             WHERE tenant_id = $1 AND scope = $2 AND idempotency_key = $3
+             FOR UPDATE`,
+            [params.tenantId, scope, params.idempotencyKey],
+          );
+          if (existingIdem.rows[0]?.request_digest !== rejectDigest) {
+            throw new IdempotencyConflictError(
+              `Idempotency key '${params.idempotencyKey}' cannot be reused with a different rejection payload`,
+              { idempotencyKey: params.idempotencyKey },
+            );
+          }
+          return this.getPaymentIntent(params.tenantId, params.paymentIntentId, tx);
+        }
+      }
+
       const current = await this.lockIntentForUpdate(
         tx,
         params.tenantId,
@@ -734,6 +852,27 @@ export class PaymentIntentService {
 
       return mapPaymentIntentRow(updated);
     });
+  }
+
+  public async listPaymentIntents(
+    tenantId: string,
+    filters: { status?: PaymentStatus; walletId?: string } = {},
+  ): Promise<PaymentIntent[]> {
+    const clauses: string[] = ['tenant_id = $1'];
+    const values: unknown[] = [tenantId];
+    if (filters.status) {
+      values.push(filters.status);
+      clauses.push(`status = $${values.length}`);
+    }
+    if (filters.walletId) {
+      values.push(filters.walletId);
+      clauses.push(`wallet_id = $${values.length}`);
+    }
+    const res = await this.db.query<PaymentIntentRow>(
+      `SELECT * FROM payment_intents WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC`,
+      values,
+    );
+    return res.rows.map(mapPaymentIntentRow);
   }
 
   public async listApprovals(tenantId: string, paymentIntentId: string): Promise<Approval[]> {

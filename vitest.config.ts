@@ -6,6 +6,8 @@ export default defineConfig({
     alias: {
       '@stp/contracts': resolve(__dirname, 'packages/contracts/src/index.ts'),
       '@stp/treasury': resolve(__dirname, 'packages/treasury/src/index.ts'),
+      '@stp/worker': resolve(__dirname, 'services/worker/src/index.ts'),
+      '@stp/api': resolve(__dirname, 'services/api/src/index.ts'),
     },
   },
   test: {

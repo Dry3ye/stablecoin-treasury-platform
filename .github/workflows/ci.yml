@@ -1,4 +1,4 @@
-name: Phase 1 Verification CI
+name: Treasury Platform Verification CI
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   pull_request:
 
 jobs:
-  verify-phase1:
+  verify:
     name: Typecheck, PGlite & Real PostgreSQL 16 Verification
     runs-on: ubuntu-latest
     services:
@@ -44,10 +44,10 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run PGlite integration suite
+      - name: Run PGlite integration & Phase 2 E2E suites
         run: npm run test:pglite
 
-      - name: Run real PostgreSQL 16 integration, concurrency, crash, constraint & reorg suite
+      - name: Run real PostgreSQL 16 integration, concurrency, crash, constraint, reorg & Phase 2 E2E suites
         env:
           DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/stp_ci
         run: npm run test:postgres
@@ -59,3 +59,11 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/stp_ci
         run: npm run evidence:phase1:postgres
+
+      - name: Run Phase 2 HTTP API + Worker evaluation on PGlite
+        run: npm run evidence:phase2
+
+      - name: Run Phase 2 HTTP API + Worker evaluation on real PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/stp_ci
+        run: npm run evidence:phase2:postgres

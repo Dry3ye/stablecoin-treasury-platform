@@ -7,16 +7,19 @@
     "node": ">=22.0.0"
   },
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "services/*"
   ],
   "scripts": {
     "build:contracts": "tsx scripts/compile-contracts.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:pglite": "vitest run tests/integration",
+    "test:pglite": "vitest run tests/integration tests/e2e",
     "test:postgres": "vitest run tests/postgres",
     "evidence:phase1": "tsx scripts/run-phase1-evidence.ts",
-    "evidence:phase1:postgres": "tsx scripts/run-phase1-evidence.ts --postgres"
+    "evidence:phase1:postgres": "tsx scripts/run-phase1-evidence.ts --postgres",
+    "evidence:phase2": "tsx scripts/run-phase2-evidence.ts",
+    "evidence:phase2:postgres": "tsx scripts/run-phase2-evidence.ts --postgres"
   },
   "devDependencies": {
     "@nomicfoundation/edr": "0.26.0",

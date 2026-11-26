@@ -533,6 +533,43 @@ export class LedgerService {
     return this.getAccountBalance(params.tenantId, acct.id);
   }
 
+  public async listBalances(params: {
+    tenantId: string;
+    walletId?: string;
+    chainId?: number;
+    tokenAddress?: string;
+  }): Promise<AccountBalanceSnapshot[]> {
+    const clauses: string[] = ['la.tenant_id = $1'];
+    const values: unknown[] = [params.tenantId];
+
+    if (params.walletId !== undefined) {
+      values.push(params.walletId);
+      clauses.push(`la.wallet_id = $${values.length}`);
+    }
+    if (params.chainId !== undefined) {
+      values.push(parseChainId(params.chainId));
+      clauses.push(`la.chain_id = $${values.length}`);
+    }
+    if (params.tokenAddress !== undefined) {
+      values.push(normalizeEvmAddress(params.tokenAddress));
+      clauses.push(`la.token_address = $${values.length}`);
+    }
+
+    const acctRes = await this.db.query<AccountRow>(
+      `SELECT la.*
+       FROM ledger_accounts la
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY la.chain_id ASC, la.token_address ASC, la.code ASC`,
+      values,
+    );
+
+    const out: AccountBalanceSnapshot[] = [];
+    for (const row of acctRes.rows) {
+      out.push(await this.getAccountBalance(params.tenantId, row.id));
+    }
+    return out;
+  }
+
   public async verifyAllEntriesBalanced(tenantId: string): Promise<{
     totalEntries: number;
     unbalancedEntryIds: string[];

@@ -2,6 +2,7 @@ export * from './db/types.js';
 export * from './db/pglite.js';
 export * from './db/pg.js';
 export * from './db/migrate.js';
+export * from './auth/auth-service.js';
 export * from './ledger/ledger-service.js';
 export * from './payments/payment-service.js';
 export * from './signer/local-external-signer.js';

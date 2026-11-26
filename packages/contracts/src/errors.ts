@@ -1,5 +1,7 @@
 export type DomainErrorCode =
   | 'VALIDATION_ERROR'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
   | 'ASSET_PRECISION_ERROR'
   | 'ASSET_MISMATCH_ERROR'
   | 'UNSUPPORTED_ASSET_ERROR'
@@ -41,6 +43,18 @@ export class TreasuryDomainError extends Error {
 export class ValidationError extends TreasuryDomainError {
   constructor(message: string, details?: Record<string, unknown>) {
     super('VALIDATION_ERROR', message, details !== undefined ? { details } : undefined);
+  }
+}
+
+export class UnauthorizedError extends TreasuryDomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('UNAUTHORIZED', message, details !== undefined ? { details } : undefined);
+  }
+}
+
+export class ForbiddenError extends TreasuryDomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('FORBIDDEN', message, details !== undefined ? { details } : undefined);
   }
 }
 

@@ -5,3 +5,4 @@ export * from './state-machine.js';
 export * from './domain.js';
 export * from './ledger.js';
 export * from './adapters.js';
+export * from './api.js';
