@@ -79,6 +79,7 @@ export interface WorkerJob {
   readonly attemptCount: number;
   readonly maxAttempts: number;
   readonly pollCount: number;
+  readonly leaseEpoch: number;
   readonly claimedBy: string | null;
   readonly claimedAt: string | null;
   readonly leaseExpiresAt: string | null;

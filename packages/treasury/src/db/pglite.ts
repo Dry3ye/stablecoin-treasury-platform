@@ -26,7 +26,7 @@ export class PgliteDatabaseClient implements DatabaseClient {
     const res = await this.db.query<T>(sql, [...params]);
     return {
       rows: res.rows,
-      rowCount: res.affectedRows ?? res.rows.length,
+      rowCount: res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0),
     };
   }
 
@@ -40,7 +40,7 @@ export class PgliteDatabaseClient implements DatabaseClient {
           const res = await pgTx.query<R>(sql, [...params]);
           return {
             rows: res.rows,
-            rowCount: res.affectedRows ?? res.rows.length,
+            rowCount: res.rows.length > 0 ? res.rows.length : (res.affectedRows ?? 0),
           };
         },
       };

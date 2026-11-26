@@ -18,6 +18,7 @@ import {
   mapBroadcastAttemptRow,
   mapSigningRequestRow,
 } from './broadcaster.js';
+import { verifySignedErc20TransferTransaction } from './tx-verification.js';
 
 const ERC20_TRANSFER_EVENT_ABI = parseAbi([
   'event Transfer(address indexed from, address indexed to, uint256 value)',
@@ -52,6 +53,7 @@ export class BroadcastRecoveryService {
   public async reconcilePaymentIntent(params: {
     tenantId: string;
     paymentIntentId: string;
+    assertExecutionActive?: () => Promise<void>;
   }): Promise<ReconcileResult> {
     const intent = await this.paymentService.getPaymentIntent(params.tenantId, params.paymentIntentId);
     if (
@@ -85,6 +87,9 @@ export class BroadcastRecoveryService {
     for (const attempt of attempts) {
       const receipt = await this.rpc.getTransactionReceipt(attempt.txHash);
       if (receipt) {
+        if (params.assertExecutionActive) {
+          await params.assertExecutionActive();
+        }
         return this.reconcileWithReceipt({
           intent,
           walletAddress: wallet.address,
@@ -97,6 +102,9 @@ export class BroadcastRecoveryService {
 
     // 2. If intent was provisionally 'included' and receipt vanished, a chain reorg occurred!
     if (intent.status === 'included') {
+      if (params.assertExecutionActive) {
+        await params.assertExecutionActive();
+      }
       const includedAttempt = attempts.find((a) => a.status === 'included') ?? attempts[0]!;
       return this.handleReorg({
         intent,
@@ -108,6 +116,9 @@ export class BroadcastRecoveryService {
     const latest = attempts[0]!;
     const pendingTx = await this.rpc.getTransactionByHash(latest.txHash);
     if (pendingTx) {
+      if (params.assertExecutionActive) {
+        await params.assertExecutionActive();
+      }
       const updated = await this.db.transaction(async (tx) => {
         const lockedRes = await tx.query<Record<string, unknown>>(
           `SELECT * FROM payment_intents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
@@ -170,6 +181,24 @@ export class BroadcastRecoveryService {
     }
 
     const signingRequest = await this.loadSigningRequest(intent.tenantId, latest.signingRequestId);
+    await verifySignedErc20TransferTransaction({
+      signedRawTx: signingRequest.signedRawTx,
+      expectedTxHash: latest.txHash,
+      expectedSignerAddress: wallet.address,
+      expectedChainId: intent.chainId,
+      expectedNonce: latest.nonce,
+      expectedTokenAddress: intent.tokenAddress,
+      expectedRecipient: intent.recipient,
+      expectedAmount: intent.amount,
+      expectedGasLimit: intent.feePolicy.gasLimit,
+      expectedMaxFeePerGasWei: latest.maxFeePerGasWei,
+      expectedMaxPriorityFeePerGasWei: latest.maxPriorityFeePerGasWei,
+    });
+
+    if (params.assertExecutionActive) {
+      await params.assertExecutionActive();
+    }
+
     try {
       const rebroadcastedHash = await this.rpc.sendRawTransaction(signingRequest.signedRawTx);
       if (rebroadcastedHash !== latest.txHash) {

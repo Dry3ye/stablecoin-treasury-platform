@@ -162,6 +162,11 @@ export class LocalEvmChain {
     return parsed.result as T;
   }
 
+  public async handleRawJsonRpc(requestBody: string): Promise<string> {
+    const response = await this.provider.handleRequest(requestBody);
+    return typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+  }
+
   public async fundEth(address: string, balanceWei: bigint): Promise<void> {
     const normalized = getAddress(address);
     await this.rpc('hardhat_setBalance', [normalized, `0x${balanceWei.toString(16)}`]);

@@ -6,9 +6,11 @@ import {
   InvalidStateTransitionError,
   PaymentIntentNotFoundError,
   ReconciliationRequiredError,
+  SignerBoundaryError,
   UnsupportedAssetError,
   ValidationError,
   WalletNotFoundError,
+  WorkerLeaseLostError,
   assertValidPaymentTransition,
   computeRequestDigest,
   type PaymentIntent,
@@ -36,6 +38,7 @@ interface WorkerJobRow extends Record<string, unknown> {
   attempt_count: unknown;
   max_attempts: unknown;
   poll_count: unknown;
+  lease_epoch: unknown;
   claimed_by: string | null;
   claimed_at: unknown;
   lease_expires_at: unknown;
@@ -67,6 +70,7 @@ export function mapWorkerJobRow(row: WorkerJobRow): WorkerJob {
     attemptCount: rowInt(row.attempt_count, 'attempt_count'),
     maxAttempts: rowInt(row.max_attempts, 'max_attempts'),
     pollCount: rowInt(row.poll_count, 'poll_count'),
+    leaseEpoch: rowInt(row.lease_epoch ?? 0, 'lease_epoch'),
     claimedBy: row.claimed_by,
     claimedAt: row.claimed_at !== null ? rowIsoTimestamp(row.claimed_at, 'claimed_at') : null,
     leaseExpiresAt:
@@ -89,7 +93,10 @@ function isNonRetryableError(err: unknown): boolean {
     err instanceof InvalidStateTransitionError ||
     err instanceof ValidationError ||
     err instanceof WalletNotFoundError ||
-    err instanceof UnsupportedAssetError
+    err instanceof UnsupportedAssetError ||
+    err instanceof SignerBoundaryError ||
+    err instanceof ReconciliationRequiredError ||
+    err instanceof WorkerLeaseLostError
   );
 }
 
@@ -110,8 +117,32 @@ function extractErrorDetails(err: unknown): { code: string; message: string } {
 export class WorkerJobQueue {
   constructor(
     private readonly db: DatabaseClient,
-    private readonly nowFn: () => Date = () => new Date(),
+    private readonly nowFn?: () => Date,
   ) {}
+
+  private async resolveTimestamps(
+    exec: QueryExecutor,
+    offsetMs = 0,
+  ): Promise<{ nowIso: string; futureIso: string }> {
+    if (this.nowFn) {
+      const now = this.nowFn();
+      return {
+        nowIso: now.toISOString(),
+        futureIso: new Date(now.getTime() + offsetMs).toISOString(),
+      };
+    }
+
+    const res = await exec.query<{ now_ts: unknown; future_ts: unknown }>(
+      `SELECT clock_timestamp() AS now_ts,
+              (clock_timestamp() + ($1::bigint * interval '1 millisecond')) AS future_ts`,
+      [Math.trunc(offsetMs)],
+    );
+    const row = res.rows[0]!;
+    return {
+      nowIso: rowIsoTimestamp(row.now_ts, 'now_ts'),
+      futureIso: rowIsoTimestamp(row.future_ts, 'future_ts'),
+    };
+  }
 
   public async enqueueSubmission(params: {
     tenantId: string;
@@ -248,7 +279,9 @@ export class WorkerJobQueue {
         assertValidPaymentTransition(intent.status, 'signing');
       }
 
-      if (this.nowFn().getTime() >= new Date(intent.expiresAt).getTime()) {
+      const { nowIso } = await this.resolveTimestamps(tx);
+
+      if (new Date(nowIso).getTime() >= new Date(intent.expiresAt).getTime()) {
         assertValidPaymentTransition(intent.status, 'expired');
         await tx.query(
           `UPDATE payment_intents
@@ -277,7 +310,6 @@ export class WorkerJobQueue {
         });
       }
 
-      const nowIso = this.nowFn().toISOString();
       const dedupeKey = `submit:${intent.id}`;
       const jobPayload = {
         paymentIntentId: intent.id,
@@ -288,8 +320,8 @@ export class WorkerJobQueue {
       const jobInsert = await tx.query<WorkerJobRow>(
         `INSERT INTO worker_jobs (
           id, tenant_id, job_type, payment_intent_id, dedupe_key, payload,
-          status, attempt_count, max_attempts, poll_count, run_after
-        ) VALUES ($1, $2, 'submit_payment_intent', $3, $4, $5::jsonb, 'pending', 0, $6, 0, $7)
+          status, attempt_count, max_attempts, poll_count, lease_epoch, run_after
+        ) VALUES ($1, $2, 'submit_payment_intent', $3, $4, $5::jsonb, 'pending', 0, $6, 0, 0, $7)
         ON CONFLICT (tenant_id, dedupe_key) WHERE status IN ('pending', 'claimed') DO NOTHING
         RETURNING *`,
         [
@@ -360,11 +392,12 @@ export class WorkerJobQueue {
     workerId: string;
     leaseDurationMs: number;
   }): Promise<{ job: WorkerJob | null; deadLetteredExpiredCount: number }> {
-    const now = this.nowFn();
-    const nowIso = now.toISOString();
-    const leaseExpiresIso = new Date(now.getTime() + params.leaseDurationMs).toISOString();
-
     return this.db.transaction(async (tx) => {
+      const { nowIso, futureIso: leaseExpiresIso } = await this.resolveTimestamps(
+        tx,
+        params.leaseDurationMs,
+      );
+
       // First transition any expired claimed jobs that already consumed max_attempts to dead_lettered.
       const deadSweep = await tx.query<WorkerJobRow>(
         `UPDATE worker_jobs
@@ -398,6 +431,7 @@ export class WorkerJobQueue {
       }
 
       // Claim next eligible pending job or reclaim expired-lease crashed job using SKIP LOCKED.
+      // lease_epoch increments strictly monotonically on every claim so stale workers are always fenced.
       const claimRes = await tx.query<WorkerJobRow>(
         `WITH candidate AS (
            SELECT id
@@ -419,6 +453,7 @@ export class WorkerJobQueue {
              claimed_at = $1,
              lease_expires_at = $3,
              attempt_count = w.attempt_count + 1,
+             lease_epoch = w.lease_epoch + 1,
              updated_at = $1
          FROM candidate
          WHERE w.id = candidate.id
@@ -433,16 +468,68 @@ export class WorkerJobQueue {
     });
   }
 
+  public async renewLease(params: {
+    job: WorkerJob;
+    leaseDurationMs: number;
+  }): Promise<{ renewed: boolean; job: WorkerJob | null }> {
+    const { nowIso, futureIso: nextLeaseExpiresIso } = await this.resolveTimestamps(
+      this.db,
+      params.leaseDurationMs,
+    );
+
+    const res = await this.db.query<WorkerJobRow>(
+      `UPDATE worker_jobs
+       SET lease_expires_at = $1,
+           updated_at = $2
+       WHERE id = $3
+         AND tenant_id = $4
+         AND status = 'claimed'
+         AND claimed_by = $5
+         AND lease_epoch = $6
+         AND lease_expires_at > $2
+       RETURNING *`,
+      [
+        nextLeaseExpiresIso,
+        nowIso,
+        params.job.id,
+        params.job.tenantId,
+        params.job.claimedBy,
+        params.job.leaseEpoch,
+      ],
+    );
+
+    return {
+      renewed: res.rowCount > 0,
+      job: res.rows[0] ? mapWorkerJobRow(res.rows[0]) : null,
+    };
+  }
+
+  public async verifyLeaseOwnership(job: WorkerJob): Promise<boolean> {
+    const { nowIso } = await this.resolveTimestamps(this.db);
+    const res = await this.db.query<{ id: string }>(
+      `SELECT id FROM worker_jobs
+       WHERE id = $1
+         AND tenant_id = $2
+         AND status = 'claimed'
+         AND claimed_by = $3
+         AND lease_epoch = $4
+         AND lease_expires_at > $5`,
+      [job.id, job.tenantId, job.claimedBy, job.leaseEpoch, nowIso],
+    );
+    return res.rows.length > 0;
+  }
+
   public async completeSubmissionAndEnqueueReconcile(params: {
     job: WorkerJob;
     scheduleReconcile: boolean;
     reconcileDelayMs?: number;
   }): Promise<{ completed: boolean; reconcileJob: WorkerJob | null }> {
-    const now = this.nowFn();
-    const nowIso = now.toISOString();
-    const runAfterIso = new Date(now.getTime() + (params.reconcileDelayMs ?? 0)).toISOString();
-
     return this.db.transaction(async (tx) => {
+      const { nowIso, futureIso: runAfterIso } = await this.resolveTimestamps(
+        tx,
+        params.reconcileDelayMs ?? 0,
+      );
+
       const doneRes = await tx.query<WorkerJobRow>(
         `UPDATE worker_jobs
          SET status = 'completed',
@@ -452,15 +539,10 @@ export class WorkerJobQueue {
            AND tenant_id = $3
            AND status = 'claimed'
            AND claimed_by = $4
-           AND attempt_count = $5
+           AND lease_epoch = $5
+           AND lease_expires_at > $1
          RETURNING *`,
-        [
-          nowIso,
-          params.job.id,
-          params.job.tenantId,
-          params.job.claimedBy,
-          params.job.attemptCount,
-        ],
+        [nowIso, params.job.id, params.job.tenantId, params.job.claimedBy, params.job.leaseEpoch],
       );
 
       if (doneRes.rowCount === 0) {
@@ -489,8 +571,8 @@ export class WorkerJobQueue {
       const recInsert = await tx.query<WorkerJobRow>(
         `INSERT INTO worker_jobs (
           id, tenant_id, job_type, payment_intent_id, dedupe_key, payload,
-          status, attempt_count, max_attempts, poll_count, run_after
-        ) VALUES ($1, $2, 'reconcile_payment_intent', $3, $4, $5::jsonb, 'pending', 0, $6, 0, $7)
+          status, attempt_count, max_attempts, poll_count, lease_epoch, run_after
+        ) VALUES ($1, $2, 'reconcile_payment_intent', $3, $4, $5::jsonb, 'pending', 0, $6, 0, 0, $7)
         ON CONFLICT (tenant_id, dedupe_key) WHERE status IN ('pending', 'claimed') DO NOTHING
         RETURNING *`,
         [
@@ -523,16 +605,18 @@ export class WorkerJobQueue {
     job: WorkerJob;
     delayMs: number;
   }): Promise<{ rescheduled: boolean; job: WorkerJob | null }> {
-    const now = this.nowFn();
-    const nowIso = now.toISOString();
-    const nextRunIso = new Date(now.getTime() + params.delayMs).toISOString();
+    const { nowIso, futureIso: nextRunIso } = await this.resolveTimestamps(this.db, params.delayMs);
 
+    // Healthy polling for confirmation/mempool progression does NOT consume failure retry attempts:
+    // claimNextJob incremented attempt_count on claim (to bound crashes), so releasing cleanly
+    // restores attempt_count while incrementing poll_count and preserving monotonic lease_epoch.
     const res = await this.db.query<WorkerJobRow>(
       `UPDATE worker_jobs
        SET status = 'pending',
            claimed_by = NULL,
            claimed_at = NULL,
            lease_expires_at = NULL,
+           attempt_count = GREATEST(0, attempt_count - 1),
            poll_count = poll_count + 1,
            run_after = $1,
            updated_at = $2
@@ -540,7 +624,8 @@ export class WorkerJobQueue {
          AND tenant_id = $4
          AND status = 'claimed'
          AND claimed_by = $5
-         AND attempt_count = $6
+         AND lease_epoch = $6
+         AND lease_expires_at > $2
        RETURNING *`,
       [
         nextRunIso,
@@ -548,7 +633,7 @@ export class WorkerJobQueue {
         params.job.id,
         params.job.tenantId,
         params.job.claimedBy,
-        params.job.attemptCount,
+        params.job.leaseEpoch,
       ],
     );
 
@@ -559,8 +644,8 @@ export class WorkerJobQueue {
   }
 
   public async completeJob(job: WorkerJob): Promise<boolean> {
-    const nowIso = this.nowFn().toISOString();
     return this.db.transaction(async (tx) => {
+      const { nowIso } = await this.resolveTimestamps(tx);
       const res = await tx.query<WorkerJobRow>(
         `UPDATE worker_jobs
          SET status = 'completed',
@@ -570,9 +655,10 @@ export class WorkerJobQueue {
            AND tenant_id = $3
            AND status = 'claimed'
            AND claimed_by = $4
-           AND attempt_count = $5
+           AND lease_epoch = $5
+           AND lease_expires_at > $1
          RETURNING *`,
-        [nowIso, job.id, job.tenantId, job.claimedBy, job.attemptCount],
+        [nowIso, job.id, job.tenantId, job.claimedBy, job.leaseEpoch],
       );
       if (res.rowCount === 0) {
         return false;
@@ -591,15 +677,14 @@ export class WorkerJobQueue {
     error: unknown;
     baseRetryDelayMs: number;
   }): Promise<{ outcome: 'retried' | 'dead_lettered' | 'fenced'; job: WorkerJob | null }> {
-    const now = this.nowFn();
-    const nowIso = now.toISOString();
     const { code, message } = extractErrorDetails(params.error);
     const canRetry = !isNonRetryableError(params.error) && params.job.attemptCount < params.job.maxAttempts;
+    const delayMs = params.baseRetryDelayMs * 2 ** Math.max(0, params.job.attemptCount - 1);
 
     return this.db.transaction(async (tx) => {
+      const { nowIso, futureIso: runAfterIso } = await this.resolveTimestamps(tx, delayMs);
+
       if (canRetry) {
-        const delayMs = params.baseRetryDelayMs * 2 ** Math.max(0, params.job.attemptCount - 1);
-        const runAfterIso = new Date(now.getTime() + delayMs).toISOString();
         const res = await tx.query<WorkerJobRow>(
           `UPDATE worker_jobs
            SET status = 'pending',
@@ -614,7 +699,8 @@ export class WorkerJobQueue {
              AND tenant_id = $6
              AND status = 'claimed'
              AND claimed_by = $7
-             AND attempt_count = $8
+             AND lease_epoch = $8
+             AND lease_expires_at > $4
            RETURNING *`,
           [
             runAfterIso,
@@ -624,7 +710,7 @@ export class WorkerJobQueue {
             params.job.id,
             params.job.tenantId,
             params.job.claimedBy,
-            params.job.attemptCount,
+            params.job.leaseEpoch,
           ],
         );
         if (res.rowCount === 0) {
@@ -644,7 +730,8 @@ export class WorkerJobQueue {
            AND tenant_id = $5
            AND status = 'claimed'
            AND claimed_by = $6
-           AND attempt_count = $7
+           AND lease_epoch = $7
+           AND lease_expires_at > $1
          RETURNING *`,
         [
           nowIso,
@@ -653,7 +740,7 @@ export class WorkerJobQueue {
           params.job.id,
           params.job.tenantId,
           params.job.claimedBy,
-          params.job.attemptCount,
+          params.job.leaseEpoch,
         ],
       );
       if (deadRes.rowCount === 0) {

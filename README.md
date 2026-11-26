@@ -41,9 +41,9 @@ Scheduled for Phases 3–4 in `docs/DESIGN_BRIEF.md`:
 
 - `contracts/`: `MockUSDC.sol` (6-decimal local test ERC-20) and compiled artifact under `contracts/artifacts/MockUSDC.json`.
 - `packages/contracts/`: shared Zod schemas, domain error types, asset/amount primitives, canonical digests, state machine rules, and adapter interfaces.
-- `packages/treasury/`: PostgreSQL schema/migrations (`001`–`003`, `PGlite` and `pg`), auth service, ledger service, payment intent service, nonce coordinator, local external signer, local EVM harness, broadcaster, and broadcast-timeout recovery service.
+- `packages/treasury/`: PostgreSQL schema/migrations (`001`–`004`, `PGlite` and `pg`), auth service, ledger service, payment intent service, nonce coordinator, local external signer, local EVM harness, independent signed transaction verifier, broadcaster, and broadcast-timeout recovery service.
 - `services/api/`: authenticated HTTP API (`@stp/api`) exposing payment creation, approval, rejection, queued submission, status, and balance endpoints.
-- `services/worker/`: durable PostgreSQL-backed background worker (`@stp/worker`) with `SKIP LOCKED` claims, lease expiration recovery, bounded retries, dead-lettering, and broadcaster/recovery integration.
+- `services/worker/`: durable PostgreSQL-backed background worker (`@stp/worker`) with `SKIP LOCKED` claims, monotonic `lease_epoch` fencing, active lease heartbeats, standalone CLI entrypoint (`cli.ts`), bounded retries, dead-lettering, and broadcaster/recovery integration.
 - `tests/fixtures/`: versioned synthetic evaluation fixtures (`phase1-scenarios.v1.json`).
 - `tests/integration/`: Vitest integration suites on `PGlite` covering ledger/DB invariants, state machine/approvals, and local EVM duplicate-submission/timeout/reorg recovery.
 - `tests/e2e/`: End-to-end HTTP API + worker + local EVM tests on `PGlite`.
@@ -62,7 +62,7 @@ Requires Node.js `>= 22` and npm. No external PostgreSQL or blockchain node is n
 npm install
 npm run build:contracts         # optional: recompiles contracts/MockUSDC.sol via solc 0.8.39
 npm run typecheck               # strict TypeScript check across packages, services, tests, and scripts
-npm test                        # runs all 27 tests across PGlite (19) and real PostgreSQL 16 (8)
+npm test                        # runs all 34 tests across PGlite (22) and real PostgreSQL 16 (12)
 npm run test:pglite             # runs PGlite integration + Phase 2 E2E suites only
 npm run test:postgres           # runs real PostgreSQL 16 suites (DATABASE_URL or embedded-postgres)
 npm run evidence:phase1         # runs Phase 1 fixture evaluation on PGlite

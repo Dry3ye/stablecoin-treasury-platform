@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { encodeFunctionData, getAddress, keccak256 } from 'viem';
+import { encodeFunctionData, getAddress } from 'viem';
 import {
   ApprovalPolicyError,
   BroadcastTimeoutError,
@@ -38,6 +38,7 @@ import {
 } from '../payments/payment-service.js';
 import { NonceCoordinator } from '../signer/nonce-coordinator.js';
 import { ERC20_TRANSFER_ABI } from './local-evm-chain.js';
+import { verifySignedErc20TransferTransaction } from './tx-verification.js';
 
 interface SigningRequestRow extends Record<string, unknown> {
   id: string;
@@ -194,11 +195,13 @@ export class PaymentBroadcaster {
   public async recoverCrashedSubmission(params: {
     tenantId: string;
     paymentIntentId: string;
+    assertExecutionActive?: () => Promise<void>;
   }): Promise<SubmitPaymentResult> {
     return this.submitPaymentIntent({
       tenantId: params.tenantId,
       paymentIntentId: params.paymentIntentId,
       resumeCrashed: true,
+      ...(params.assertExecutionActive ? { assertExecutionActive: params.assertExecutionActive } : {}),
     });
   }
 
@@ -207,6 +210,7 @@ export class PaymentBroadcaster {
     paymentIntentId: string;
     expectedVersion?: number;
     resumeCrashed?: boolean;
+    assertExecutionActive?: () => Promise<void>;
   }): Promise<SubmitPaymentResult> {
     const initial = await this.paymentService.getPaymentIntent(params.tenantId, params.paymentIntentId);
     const wallet = await this.paymentService.getWallet(params.tenantId, initial.walletId);
@@ -435,6 +439,10 @@ export class PaymentBroadcaster {
         });
       }
 
+      if (params.assertExecutionActive) {
+        await params.assertExecutionActive();
+      }
+
       const calldata = normalizeHexBytes(
         encodeFunctionData({
           abi: ERC20_TRANSFER_ABI,
@@ -459,13 +467,21 @@ export class PaymentBroadcaster {
         approvalPayloadDigest: prepared.intent.approvedDigest!,
       });
 
-      this.verifySignedPayload(signed.signedRawTransaction, signed.transactionHash, {
+      await verifySignedErc20TransferTransaction({
+        signedRawTx: signed.signedRawTransaction,
+        expectedTxHash: signed.transactionHash,
         expectedSignerAddress: prepared.signerAddress,
-        actualSignerAddress: signed.signerAddress,
         expectedChainId: prepared.intent.chainId,
-        actualChainId: signed.chainId,
         expectedNonce: prepared.leaseNonce,
-        actualNonce: signed.nonce,
+        expectedTokenAddress: prepared.intent.tokenAddress,
+        expectedRecipient: prepared.intent.recipient,
+        expectedAmount: prepared.intent.amount,
+        expectedGasLimit: prepared.intent.feePolicy.gasLimit,
+        expectedMaxFeePerGasWei: prepared.intent.feePolicy.maxFeePerGasWei,
+        expectedMaxPriorityFeePerGasWei: prepared.intent.feePolicy.maxPriorityFeePerGasWei,
+        metadataSignerAddress: signed.signerAddress,
+        metadataChainId: signed.chainId,
+        metadataNonce: signed.nonce,
       });
 
       if (this.afterSigningBeforePersistHook) {
@@ -474,6 +490,10 @@ export class PaymentBroadcaster {
           nonce: signed.nonce,
           txHash: signed.transactionHash,
         });
+      }
+
+      if (params.assertExecutionActive) {
+        await params.assertExecutionActive();
       }
 
       // CRITICAL INVARIANT (§8): Persist signed transaction identity BEFORE broadcasting.
@@ -506,11 +526,17 @@ export class PaymentBroadcaster {
       });
     }
 
+    if (params.assertExecutionActive) {
+      await params.assertExecutionActive();
+    }
+
     return this.broadcastPersistedAttempt({
       intent: intentAfterSign,
       signingRequest,
       broadcastAttempt,
+      expectedSignerAddress: wallet.address,
       allowClaimFromBroadcasting: Boolean(params.resumeCrashed),
+      ...(params.assertExecutionActive ? { assertExecutionActive: params.assertExecutionActive } : {}),
     });
   }
 
@@ -590,13 +616,21 @@ export class PaymentBroadcaster {
       approvalPayloadDigest: initial.approvedDigest ?? initial.payloadDigest,
     });
 
-    this.verifySignedPayload(signed.signedRawTransaction, signed.transactionHash, {
+    await verifySignedErc20TransferTransaction({
+      signedRawTx: signed.signedRawTransaction,
+      expectedTxHash: signed.transactionHash,
       expectedSignerAddress: wallet.address,
-      actualSignerAddress: signed.signerAddress,
       expectedChainId: initial.chainId,
-      actualChainId: signed.chainId,
       expectedNonce: activeLease.nonce,
-      actualNonce: signed.nonce,
+      expectedTokenAddress: initial.tokenAddress,
+      expectedRecipient: initial.recipient,
+      expectedAmount: initial.amount,
+      expectedGasLimit: initial.feePolicy.gasLimit,
+      expectedMaxFeePerGasWei: params.newMaxFeePerGasWei,
+      expectedMaxPriorityFeePerGasWei: params.newMaxPriorityFeePerGasWei,
+      metadataSignerAddress: signed.signerAddress,
+      metadataChainId: signed.chainId,
+      metadataNonce: signed.nonce,
     });
 
     const persisted = await this.db.transaction(async (tx) => {
@@ -682,7 +716,10 @@ export class PaymentBroadcaster {
       };
     });
 
-    return this.broadcastPersistedAttempt(persisted);
+    return this.broadcastPersistedAttempt({
+      ...persisted,
+      expectedSignerAddress: wallet.address,
+    });
   }
 
   public async listSigningRequests(tenantId: string, paymentIntentId: string): Promise<SigningRequest[]> {
@@ -811,8 +848,29 @@ export class PaymentBroadcaster {
     intent: PaymentIntent;
     signingRequest: SigningRequest;
     broadcastAttempt: BroadcastAttempt;
+    expectedSignerAddress: EvmAddress;
     allowClaimFromBroadcasting?: boolean;
+    assertExecutionActive?: () => Promise<void>;
   }): Promise<SubmitPaymentResult> {
+    // Independently validate persisted signed transaction bytes BEFORE claiming or broadcasting.
+    await verifySignedErc20TransferTransaction({
+      signedRawTx: params.signingRequest.signedRawTx,
+      expectedTxHash: params.signingRequest.txHash,
+      expectedSignerAddress: params.expectedSignerAddress,
+      expectedChainId: params.intent.chainId,
+      expectedNonce: params.broadcastAttempt.nonce,
+      expectedTokenAddress: params.intent.tokenAddress,
+      expectedRecipient: params.intent.recipient,
+      expectedAmount: params.intent.amount,
+      expectedGasLimit: params.intent.feePolicy.gasLimit,
+      expectedMaxFeePerGasWei: params.broadcastAttempt.maxFeePerGasWei,
+      expectedMaxPriorityFeePerGasWei: params.broadcastAttempt.maxPriorityFeePerGasWei,
+    });
+
+    if (params.assertExecutionActive) {
+      await params.assertExecutionActive();
+    }
+
     const claimRes = await this.db.transaction(async (tx) => {
       const claimStatuses = params.allowClaimFromBroadcasting
         ? `('persisted_before_broadcast', 'broadcasting')`
@@ -858,6 +916,9 @@ export class PaymentBroadcaster {
     }
 
     try {
+      if (params.assertExecutionActive) {
+        await params.assertExecutionActive();
+      }
       const returnedHash = await this.rpc.sendRawTransaction(params.signingRequest.signedRawTx);
       if (returnedHash !== params.signingRequest.txHash) {
         throw new SignerBoundaryError(
@@ -992,35 +1053,6 @@ export class PaymentBroadcaster {
       signingRequest: params.signingRequest,
       broadcastAttempt: updated.broadcastAttempt,
     };
-  }
-
-  private verifySignedPayload(
-    signedRawTx: HexBytes,
-    txHash: TxHash,
-    bounds: {
-      expectedSignerAddress: EvmAddress;
-      actualSignerAddress: EvmAddress;
-      expectedChainId: number;
-      actualChainId: number;
-      expectedNonce: bigint;
-      actualNonce: bigint;
-    },
-  ): void {
-    const computedHash = normalizeTxHash(keccak256(signedRawTx));
-    if (computedHash !== txHash) {
-      throw new SignerBoundaryError(
-        `Signer returned inconsistent txHash: expected keccak256=${computedHash}, got=${txHash}`,
-      );
-    }
-    if (bounds.actualSignerAddress !== bounds.expectedSignerAddress) {
-      throw new SignerBoundaryError('Signed transaction address mismatch');
-    }
-    if (bounds.actualChainId !== bounds.expectedChainId) {
-      throw new SignerBoundaryError('Signed transaction chainId mismatch');
-    }
-    if (bounds.actualNonce !== bounds.expectedNonce) {
-      throw new SignerBoundaryError('Signed transaction nonce mismatch');
-    }
   }
 
   private async getLatestBroadcastAttempt(

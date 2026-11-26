@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { WorkerJob } from '@stp/contracts';
+import {
+  ExternalRpcError,
+  ReconciliationRequiredError,
+  WorkerLeaseLostError,
+  type WorkerJob,
+} from '@stp/contracts';
 import type {
   BroadcastRecoveryService,
   PaymentBroadcaster,
@@ -25,6 +30,8 @@ export interface TreasuryWorkerOptions {
   readonly broadcaster: PaymentBroadcaster;
   readonly recovery: BroadcastRecoveryService;
   readonly leaseDurationMs?: number;
+  readonly heartbeatIntervalMs?: number;
+  readonly enableLeaseHeartbeat?: boolean;
   readonly pollIntervalMs?: number;
   readonly reconcilePollDelayMs?: number;
   readonly baseRetryDelayMs?: number;
@@ -63,6 +70,8 @@ export class TreasuryWorker {
   private readonly broadcaster: PaymentBroadcaster;
   private readonly recovery: BroadcastRecoveryService;
   private readonly leaseDurationMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly enableLeaseHeartbeat: boolean;
   private readonly pollIntervalMs: number;
   private readonly reconcilePollDelayMs: number;
   private readonly baseRetryDelayMs: number;
@@ -83,6 +92,9 @@ export class TreasuryWorker {
     this.broadcaster = options.broadcaster;
     this.recovery = options.recovery;
     this.leaseDurationMs = options.leaseDurationMs ?? 30_000;
+    this.enableLeaseHeartbeat = options.enableLeaseHeartbeat ?? true;
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ?? Math.max(10, Math.floor(this.leaseDurationMs / 3));
     this.pollIntervalMs = options.pollIntervalMs ?? 50;
     this.reconcilePollDelayMs = options.reconcilePollDelayMs ?? 25;
     this.baseRetryDelayMs = options.baseRetryDelayMs ?? 25;
@@ -126,24 +138,100 @@ export class TreasuryWorker {
       return { claimed: false, job: null, outcome: 'idle' };
     }
 
+    let activeJob = job;
+    let leaseLost = false;
+    let heartbeatStopped = false;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let heartbeatInFlight: Promise<void> | null = null;
+
+    const stopHeartbeat = async () => {
+      if (heartbeatStopped) {
+        return;
+      }
+      heartbeatStopped = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (heartbeatInFlight) {
+        await heartbeatInFlight;
+        heartbeatInFlight = null;
+      }
+    };
+
+    if (this.enableLeaseHeartbeat) {
+      heartbeatTimer = setInterval(() => {
+        if (heartbeatStopped || leaseLost || heartbeatInFlight) {
+          return;
+        }
+        heartbeatInFlight = (async () => {
+          try {
+            const renewed = await this.queue.renewLease({
+              job: activeJob,
+              leaseDurationMs: this.leaseDurationMs,
+            });
+            if (!renewed.renewed) {
+              leaseLost = true;
+              heartbeatStopped = true;
+              if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = null;
+              }
+            } else if (renewed.job) {
+              activeJob = renewed.job;
+            }
+          } catch {
+            // Transient DB error or shutdown; active lease assertion will verify ownership before side effects.
+          } finally {
+            heartbeatInFlight = null;
+          }
+        })();
+      }, this.heartbeatIntervalMs);
+      heartbeatTimer.unref();
+    }
+
+    const assertLeaseOwnership = async (): Promise<void> => {
+      if (leaseLost) {
+        throw new WorkerLeaseLostError(
+          `Worker ${this.workerId} lost lease ownership for job ${activeJob.id} (epoch ${activeJob.leaseEpoch})`,
+          { jobId: activeJob.id, workerId: this.workerId, leaseEpoch: activeJob.leaseEpoch },
+        );
+      }
+      const stillOwned = await this.queue.verifyLeaseOwnership(activeJob);
+      if (!stillOwned) {
+        leaseLost = true;
+        throw new WorkerLeaseLostError(
+          `Worker ${this.workerId} lease expired or was reclaimed for job ${activeJob.id} (epoch ${activeJob.leaseEpoch})`,
+          { jobId: activeJob.id, workerId: this.workerId, leaseEpoch: activeJob.leaseEpoch },
+        );
+      }
+    };
+
     try {
       if (this.beforeExecuteJobHook) {
-        await this.beforeExecuteJobHook({ workerId: this.workerId, job });
+        await this.beforeExecuteJobHook({ workerId: this.workerId, job: activeJob });
       }
 
-      if (job.jobType === 'submit_payment_intent') {
-        const intent = await this.paymentService.getPaymentIntent(job.tenantId, job.paymentIntentId);
+      await assertLeaseOwnership();
+
+      if (activeJob.jobType === 'submit_payment_intent') {
+        const intent = await this.paymentService.getPaymentIntent(
+          activeJob.tenantId,
+          activeJob.paymentIntentId,
+        );
 
         if (intent.status === 'approved' || intent.status === 'reorged') {
           await this.broadcaster.submitPaymentIntent({
-            tenantId: job.tenantId,
-            paymentIntentId: job.paymentIntentId,
+            tenantId: activeJob.tenantId,
+            paymentIntentId: activeJob.paymentIntentId,
+            assertExecutionActive: assertLeaseOwnership,
           });
         } else if (intent.status === 'signing' || intent.status === 'signed') {
           // Recover an intent whose previous worker crashed mid-signing or pre/post-RPC broadcast.
           await this.broadcaster.recoverCrashedSubmission({
-            tenantId: job.tenantId,
-            paymentIntentId: job.paymentIntentId,
+            tenantId: activeJob.tenantId,
+            paymentIntentId: activeJob.paymentIntentId,
+            assertExecutionActive: assertLeaseOwnership,
           });
         } else if (
           intent.status !== 'submitted' &&
@@ -151,19 +239,24 @@ export class TreasuryWorker {
           intent.status !== 'finalized' &&
           intent.status !== 'unknown'
         ) {
-          // Terminal/non-submittable states should fail cleanly rather than stall.
           throw new Error(`Cannot execute submit job in payment status '${intent.status}'`);
         }
 
         if (this.beforeCompleteSubmissionHook) {
           await this.beforeCompleteSubmissionHook({
             workerId: this.workerId,
-            job,
-            paymentIntentId: job.paymentIntentId,
+            job: activeJob,
+            paymentIntentId: activeJob.paymentIntentId,
           });
         }
 
-        const latestIntent = await this.paymentService.getPaymentIntent(job.tenantId, job.paymentIntentId);
+        await stopHeartbeat();
+        await assertLeaseOwnership();
+
+        const latestIntent = await this.paymentService.getPaymentIntent(
+          activeJob.tenantId,
+          activeJob.paymentIntentId,
+        );
         const alreadyTerminal =
           latestIntent.status === 'finalized' ||
           latestIntent.status === 'failed' ||
@@ -171,20 +264,21 @@ export class TreasuryWorker {
           latestIntent.status === 'expired';
 
         const comp = await this.queue.completeSubmissionAndEnqueueReconcile({
-          job,
+          job: activeJob,
           scheduleReconcile: !alreadyTerminal,
           reconcileDelayMs: 0,
         });
 
         const outcome = comp.completed ? 'submission_completed' : 'fenced';
-        this.onJobProcessed?.({ workerId: this.workerId, job, outcome });
-        return { claimed: true, job, outcome };
+        this.onJobProcessed?.({ workerId: this.workerId, job: activeJob, outcome });
+        return { claimed: true, job: activeJob, outcome };
       }
 
-      if (job.jobType === 'reconcile_payment_intent') {
+      if (activeJob.jobType === 'reconcile_payment_intent') {
         const rec = await this.recovery.reconcilePaymentIntent({
-          tenantId: job.tenantId,
-          paymentIntentId: job.paymentIntentId,
+          tenantId: activeJob.tenantId,
+          paymentIntentId: activeJob.paymentIntentId,
+          assertExecutionActive: assertLeaseOwnership,
         });
 
         if (
@@ -192,41 +286,67 @@ export class TreasuryWorker {
           rec.outcome === 'already_terminal' ||
           rec.outcome === 'reconciled_reverted_failed'
         ) {
-          const completed = await this.queue.completeJob(job);
+          await stopHeartbeat();
+          await assertLeaseOwnership();
+          const completed = await this.queue.completeJob(activeJob);
           const outcome = completed ? 'reconcile_terminal' : 'fenced';
-          this.onJobProcessed?.({ workerId: this.workerId, job, outcome });
-          return { claimed: true, job, outcome };
+          this.onJobProcessed?.({ workerId: this.workerId, job: activeJob, outcome });
+          return { claimed: true, job: activeJob, outcome };
         }
 
-        if (job.pollCount >= this.maxReconcilePolls) {
-          throw new Error(
-            `Exceeded maximum reconciliation polls (${this.maxReconcilePolls}) for ${job.paymentIntentId}`,
+        if (rec.outcome === 'rebroadcast_still_uncertain') {
+          throw new ExternalRpcError(
+            `Rebroadcast failed during reconciliation for ${activeJob.paymentIntentId}; scheduling retry`,
+            { retryable: true, details: { paymentIntentId: activeJob.paymentIntentId } },
           );
         }
 
+        if (activeJob.pollCount >= this.maxReconcilePolls) {
+          throw new ReconciliationRequiredError(
+            `Exceeded maximum reconciliation polls (${this.maxReconcilePolls}) for ${activeJob.paymentIntentId}`,
+            {
+              paymentIntentId: activeJob.paymentIntentId,
+              pollCount: activeJob.pollCount,
+              maxReconcilePolls: this.maxReconcilePolls,
+            },
+          );
+        }
+
+        await stopHeartbeat();
+        await assertLeaseOwnership();
+
         const res = await this.queue.rescheduleReconcilePoll({
-          job,
+          job: activeJob,
           delayMs: this.reconcilePollDelayMs,
         });
         const outcome = res.rescheduled ? 'reconcile_rescheduled' : 'fenced';
-        this.onJobProcessed?.({ workerId: this.workerId, job, outcome });
-        return { claimed: true, job, outcome };
+        this.onJobProcessed?.({ workerId: this.workerId, job: res.job ?? activeJob, outcome });
+        return { claimed: true, job: res.job ?? activeJob, outcome };
       }
 
-      throw new Error(`Unsupported worker job type: ${String(job.jobType)}`);
+      throw new Error(`Unsupported worker job type: ${String(activeJob.jobType)}`);
     } catch (err) {
+      await stopHeartbeat();
+
       if (err instanceof SimulatedWorkerTerminationError) {
         // Simulate abrupt OS crash: leave job row claimed so lease expiration recovers it.
         throw err;
       }
 
+      if (err instanceof WorkerLeaseLostError) {
+        this.onJobProcessed?.({ workerId: this.workerId, job: activeJob, outcome: 'fenced' });
+        return { claimed: true, job: activeJob, outcome: 'fenced' };
+      }
+
       const failRes = await this.queue.failOrRetryJob({
-        job,
+        job: activeJob,
         error: err,
         baseRetryDelayMs: this.baseRetryDelayMs,
       });
-      this.onJobProcessed?.({ workerId: this.workerId, job, outcome: failRes.outcome });
-      return { claimed: true, job: failRes.job ?? job, outcome: failRes.outcome };
+      this.onJobProcessed?.({ workerId: this.workerId, job: activeJob, outcome: failRes.outcome });
+      return { claimed: true, job: failRes.job ?? activeJob, outcome: failRes.outcome };
+    } finally {
+      await stopHeartbeat();
     }
   }
 

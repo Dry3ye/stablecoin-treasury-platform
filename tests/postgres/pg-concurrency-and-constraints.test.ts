@@ -67,6 +67,7 @@ describe('Real PostgreSQL: migrations, multi-connection concurrency, and SQL con
       '001_phase1_foundation.sql',
       '002_cross_tenant_hardening.sql',
       '003_phase2_auth_and_worker_queue.sql',
+      '004_worker_lease_hardening.sql',
     ]);
 
     // Hold two concurrent explicit transactions so two distinct PostgreSQL backend PIDs are active simultaneously
@@ -203,11 +204,16 @@ describe('Real PostgreSQL: migrations, multi-connection concurrency, and SQL con
       intents.push(approved);
     }
 
+    // Disable automine during concurrent multi-connection broadcasts so EDR's mempool
+    // accepts nonces [0, 1, 2] regardless of which goroutine/promise hits RPC first.
+    await chain.setAutoMine(false);
     const submitResults = await Promise.all([
       broadcasterA.submitPaymentIntent({ tenantId: 'tenant_pg', paymentIntentId: intents[0]!.id }),
       broadcasterB.submitPaymentIntent({ tenantId: 'tenant_pg', paymentIntentId: intents[1]!.id }),
       broadcasterC.submitPaymentIntent({ tenantId: 'tenant_pg', paymentIntentId: intents[2]!.id }),
     ]);
+    await chain.mineBlocks(1);
+    await chain.setAutoMine(true);
 
     expect(submitResults.every((r) => r.disposition === 'submitted')).toBe(true);
     const allocatedNonces = submitResults

@@ -9,5 +9,6 @@ export * from './signer/local-external-signer.js';
 export * from './signer/nonce-coordinator.js';
 export * from './chain/local-evm-chain.js';
 export * from './chain/viem-rpc-adapter.js';
+export * from './chain/tx-verification.js';
 export * from './chain/broadcaster.js';
 export * from './chain/recovery.js';

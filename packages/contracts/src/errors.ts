@@ -18,7 +18,8 @@ export type DomainErrorCode =
   | 'BROADCAST_TIMEOUT'
   | 'EXTERNAL_RPC_ERROR'
   | 'SIGNER_BOUNDARY_ERROR'
-  | 'RECONCILIATION_REQUIRED';
+  | 'RECONCILIATION_REQUIRED'
+  | 'WORKER_LEASE_LOST';
 
 export class TreasuryDomainError extends Error {
   public readonly code: DomainErrorCode;
@@ -167,5 +168,14 @@ export class SignerBoundaryError extends TreasuryDomainError {
 export class ReconciliationRequiredError extends TreasuryDomainError {
   constructor(message: string, details?: Record<string, unknown>) {
     super('RECONCILIATION_REQUIRED', message, details !== undefined ? { details } : undefined);
+  }
+}
+
+export class WorkerLeaseLostError extends TreasuryDomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('WORKER_LEASE_LOST', message, {
+      retryable: false,
+      ...(details !== undefined ? { details } : {}),
+    });
   }
 }
