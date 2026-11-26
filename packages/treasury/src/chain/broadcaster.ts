@@ -136,11 +136,29 @@ export interface PaymentBroadcasterOptions {
   readonly signer: ExternalSignerAdapter;
   readonly rpc: EvmRpcAdapter;
   readonly nowFn?: () => Date;
+  /** Test hook invoked right after reserving nonce + transitioning to 'signing', before external signer call. */
+  readonly afterNonceReservedHook?: (ctx: {
+    intent: PaymentIntent;
+    nonce: bigint;
+  }) => Promise<void>;
+  /** Test hook invoked right after external signer returns signed tx, before persisting signing_requests. */
+  readonly afterSigningBeforePersistHook?: (ctx: {
+    intent: PaymentIntent;
+    nonce: bigint;
+    txHash: TxHash;
+  }) => Promise<void>;
   /** Test hook invoked right after persisting signed tx and before RPC broadcast. */
   readonly beforeBroadcastHook?: (ctx: {
     intent: PaymentIntent;
     signingRequest: SigningRequest;
     broadcastAttempt: BroadcastAttempt;
+  }) => Promise<void>;
+  /** Test hook invoked right after RPC accepts raw tx and before DB records 'submitted'. */
+  readonly afterRpcAcceptBeforeDbHook?: (ctx: {
+    intent: PaymentIntent;
+    signingRequest: SigningRequest;
+    broadcastAttempt: BroadcastAttempt;
+    acceptedTxHash: TxHash;
   }) => Promise<void>;
 }
 
@@ -151,7 +169,10 @@ export class PaymentBroadcaster {
   private readonly signer: ExternalSignerAdapter;
   private readonly rpc: EvmRpcAdapter;
   private readonly nowFn: () => Date;
+  private readonly afterNonceReservedHook?: PaymentBroadcasterOptions['afterNonceReservedHook'];
+  private readonly afterSigningBeforePersistHook?: PaymentBroadcasterOptions['afterSigningBeforePersistHook'];
   private readonly beforeBroadcastHook?: PaymentBroadcasterOptions['beforeBroadcastHook'];
+  private readonly afterRpcAcceptBeforeDbHook?: PaymentBroadcasterOptions['afterRpcAcceptBeforeDbHook'];
 
   constructor(options: PaymentBroadcasterOptions) {
     this.db = options.db;
@@ -160,13 +181,32 @@ export class PaymentBroadcaster {
     this.signer = options.signer;
     this.rpc = options.rpc;
     this.nowFn = options.nowFn ?? (() => new Date());
+    this.afterNonceReservedHook = options.afterNonceReservedHook;
+    this.afterSigningBeforePersistHook = options.afterSigningBeforePersistHook;
     this.beforeBroadcastHook = options.beforeBroadcastHook;
+    this.afterRpcAcceptBeforeDbHook = options.afterRpcAcceptBeforeDbHook;
+  }
+
+  /**
+   * Recovers a crashed submission from persisted PostgreSQL state after process restart.
+   * Safe across crashes after nonce reservation, after signing, before broadcast, and after RPC acceptance.
+   */
+  public async recoverCrashedSubmission(params: {
+    tenantId: string;
+    paymentIntentId: string;
+  }): Promise<SubmitPaymentResult> {
+    return this.submitPaymentIntent({
+      tenantId: params.tenantId,
+      paymentIntentId: params.paymentIntentId,
+      resumeCrashed: true,
+    });
   }
 
   public async submitPaymentIntent(params: {
     tenantId: string;
     paymentIntentId: string;
     expectedVersion?: number;
+    resumeCrashed?: boolean;
   }): Promise<SubmitPaymentResult> {
     const initial = await this.paymentService.getPaymentIntent(params.tenantId, params.paymentIntentId);
     const wallet = await this.paymentService.getWallet(params.tenantId, initial.walletId);
@@ -205,9 +245,34 @@ export class PaymentBroadcaster {
       }
 
       if (intent.status === 'signing') {
+        if (!params.resumeCrashed) {
+          return {
+            mode: 'already_in_flight' as const,
+            intent,
+          };
+        }
+        const existingSigning = await this.getActiveSigningRequestForIntent(tx, intent.tenantId, intent.id);
+        const existingAttempt = await this.getLatestBroadcastAttempt(tx, intent.tenantId, intent.id);
+        if (existingSigning && existingAttempt) {
+          return {
+            mode: 'resume_persisted_signed' as const,
+            intent,
+            broadcastAttempt: existingAttempt,
+            signingRequest: existingSigning,
+          };
+        }
+        const activeLease = await this.nonceCoordinator.getActiveLease(tx, intent.tenantId, intent.id);
+        if (!activeLease) {
+          throw new ReconciliationRequiredError(
+            `PaymentIntent ${intent.id} is stuck in 'signing' without an active nonce lease`,
+          );
+        }
         return {
-          mode: 'already_in_flight' as const,
+          mode: 'needs_signing' as const,
           intent,
+          leaseNonce: activeLease.nonce,
+          signerAddress: wallet.address,
+          signerKeyId: wallet.signerKeyId,
         };
       }
 
@@ -228,7 +293,7 @@ export class PaymentBroadcaster {
             `PaymentIntent ${intent.id} is 'signed' without persisted broadcast attempt`,
           );
         }
-        if (latestAttempt.status === 'broadcasting') {
+        if (latestAttempt.status === 'broadcasting' && !params.resumeCrashed) {
           return {
             mode: 'already_in_flight' as const,
             intent,
@@ -348,7 +413,28 @@ export class PaymentBroadcaster {
       intentAfterSign = prepared.intent;
       signingRequest = prepared.signingRequest;
       broadcastAttempt = prepared.broadcastAttempt;
+
+      // Before broadcasting a persisted signed tx on recovery, verify if the RPC node already accepted/mined it.
+      const [existingReceipt, existingPending] = await Promise.all([
+        this.rpc.getTransactionReceipt(signingRequest.txHash),
+        this.rpc.getTransactionByHash(signingRequest.txHash),
+      ]);
+      if (existingReceipt || existingPending) {
+        return this.recordBroadcastAccepted({
+          intent: intentAfterSign,
+          signingRequest,
+          broadcastAttempt,
+          replayed: true,
+        });
+      }
     } else if (prepared.mode === 'needs_signing') {
+      if (this.afterNonceReservedHook) {
+        await this.afterNonceReservedHook({
+          intent: prepared.intent,
+          nonce: prepared.leaseNonce,
+        });
+      }
+
       const calldata = normalizeHexBytes(
         encodeFunctionData({
           abi: ERC20_TRANSFER_ABI,
@@ -381,6 +467,14 @@ export class PaymentBroadcaster {
         expectedNonce: prepared.leaseNonce,
         actualNonce: signed.nonce,
       });
+
+      if (this.afterSigningBeforePersistHook) {
+        await this.afterSigningBeforePersistHook({
+          intent: prepared.intent,
+          nonce: signed.nonce,
+          txHash: signed.transactionHash,
+        });
+      }
 
       // CRITICAL INVARIANT (§8): Persist signed transaction identity BEFORE broadcasting.
       const persisted = await this.persistSignedAttemptBeforeBroadcast({
@@ -416,6 +510,7 @@ export class PaymentBroadcaster {
       intent: intentAfterSign,
       signingRequest,
       broadcastAttempt,
+      allowClaimFromBroadcasting: Boolean(params.resumeCrashed),
     });
   }
 
@@ -716,12 +811,16 @@ export class PaymentBroadcaster {
     intent: PaymentIntent;
     signingRequest: SigningRequest;
     broadcastAttempt: BroadcastAttempt;
+    allowClaimFromBroadcasting?: boolean;
   }): Promise<SubmitPaymentResult> {
     const claimRes = await this.db.transaction(async (tx) => {
+      const claimStatuses = params.allowClaimFromBroadcasting
+        ? `('persisted_before_broadcast', 'broadcasting')`
+        : `('persisted_before_broadcast')`;
       const claimed = await tx.query<BroadcastAttemptRow>(
         `UPDATE broadcast_attempts
          SET status = 'broadcasting', updated_at = NOW()
-         WHERE tenant_id = $1 AND id = $2 AND status = 'persisted_before_broadcast'
+         WHERE tenant_id = $1 AND id = $2 AND status IN ${claimStatuses}
          RETURNING *`,
         [params.intent.tenantId, params.broadcastAttempt.id],
       );
@@ -766,51 +865,21 @@ export class PaymentBroadcaster {
         );
       }
 
-      const updated = await this.db.transaction(async (tx) => {
-        const intentRes = await tx.query<Record<string, unknown>>(
-          `SELECT * FROM payment_intents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
-          [params.intent.tenantId, params.intent.id],
-        );
-        const locked = mapPaymentIntentRow(intentRes.rows[0] as never);
-        assertValidPaymentTransition(locked.status, 'submitted');
-
-        const baRes = await tx.query<BroadcastAttemptRow>(
-          `UPDATE broadcast_attempts
-           SET status = 'broadcasted', updated_at = NOW()
-           WHERE tenant_id = $1 AND id = $2
-           RETURNING *`,
-          [locked.tenantId, params.broadcastAttempt.id],
-        );
-
-        const piRes = await tx.query<Record<string, unknown>>(
-          `UPDATE payment_intents
-           SET status = 'submitted', version = version + 1, updated_at = NOW()
-           WHERE tenant_id = $1 AND id = $2
-           RETURNING *`,
-          [locked.tenantId, locked.id],
-        );
-
-        await this.appendOutbox(tx, locked.tenantId, locked.id, 'payment_intent.submitted', {
-          paymentIntentId: locked.id,
-          broadcastAttemptId: params.broadcastAttempt.id,
-          txHash: params.signingRequest.txHash,
-          nonce: params.signingRequest.nonce.toString(),
+      if (this.afterRpcAcceptBeforeDbHook) {
+        await this.afterRpcAcceptBeforeDbHook({
+          intent: params.intent,
+          signingRequest: params.signingRequest,
+          broadcastAttempt: claimRes.attempt,
+          acceptedTxHash: returnedHash,
         });
+      }
 
-        return {
-          intent: mapPaymentIntentRow(piRes.rows[0] as never),
-          broadcastAttempt: mapBroadcastAttemptRow(baRes.rows[0]!),
-        };
-      });
-
-      return {
-        disposition: 'submitted',
-        replayed: false,
-        requiresReconciliation: false,
-        intent: updated.intent,
+      return this.recordBroadcastAccepted({
+        intent: params.intent,
         signingRequest: params.signingRequest,
-        broadcastAttempt: updated.broadcastAttempt,
-      };
+        broadcastAttempt: claimRes.attempt,
+        replayed: false,
+      });
     } catch (err) {
       if (err instanceof BroadcastTimeoutError || err instanceof ExternalRpcError) {
         const updated = await this.db.transaction(async (tx) => {
@@ -869,6 +938,62 @@ export class PaymentBroadcaster {
     }
   }
 
+  private async recordBroadcastAccepted(params: {
+    intent: PaymentIntent;
+    signingRequest: SigningRequest;
+    broadcastAttempt: BroadcastAttempt;
+    replayed: boolean;
+  }): Promise<SubmitPaymentResult> {
+    const updated = await this.db.transaction(async (tx) => {
+      const intentRes = await tx.query<Record<string, unknown>>(
+        `SELECT * FROM payment_intents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [params.intent.tenantId, params.intent.id],
+      );
+      const locked = mapPaymentIntentRow(intentRes.rows[0] as never);
+
+      const baRes = await tx.query<BroadcastAttemptRow>(
+        `UPDATE broadcast_attempts
+         SET status = 'broadcasted', updated_at = NOW()
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING *`,
+        [locked.tenantId, params.broadcastAttempt.id],
+      );
+
+      let nextIntent = locked;
+      if (locked.status === 'signed' || locked.status === 'submitted' || locked.status === 'reorged') {
+        assertValidPaymentTransition(locked.status, 'submitted');
+        const piRes = await tx.query<Record<string, unknown>>(
+          `UPDATE payment_intents
+           SET status = 'submitted', version = version + 1, updated_at = NOW()
+           WHERE tenant_id = $1 AND id = $2
+           RETURNING *`,
+          [locked.tenantId, locked.id],
+        );
+        nextIntent = mapPaymentIntentRow(piRes.rows[0] as never);
+        await this.appendOutbox(tx, locked.tenantId, locked.id, 'payment_intent.submitted', {
+          paymentIntentId: locked.id,
+          broadcastAttemptId: params.broadcastAttempt.id,
+          txHash: params.signingRequest.txHash,
+          nonce: params.signingRequest.nonce.toString(),
+        });
+      }
+
+      return {
+        intent: nextIntent,
+        broadcastAttempt: mapBroadcastAttemptRow(baRes.rows[0]!),
+      };
+    });
+
+    return {
+      disposition: 'submitted',
+      replayed: params.replayed,
+      requiresReconciliation: false,
+      intent: updated.intent,
+      signingRequest: params.signingRequest,
+      broadcastAttempt: updated.broadcastAttempt,
+    };
+  }
+
   private verifySignedPayload(
     signedRawTx: HexBytes,
     txHash: TxHash,
@@ -921,6 +1046,21 @@ export class PaymentBroadcaster {
     const res = await exec.query<SigningRequestRow>(
       `SELECT * FROM signing_requests WHERE tenant_id = $1 AND id = $2`,
       [tenantId, signingRequestId],
+    );
+    return res.rows[0] ? mapSigningRequestRow(res.rows[0]) : null;
+  }
+
+  private async getActiveSigningRequestForIntent(
+    exec: QueryExecutor,
+    tenantId: string,
+    paymentIntentId: string,
+  ): Promise<SigningRequest | null> {
+    const res = await exec.query<SigningRequestRow>(
+      `SELECT * FROM signing_requests
+       WHERE tenant_id = $1 AND payment_intent_id = $2 AND status = 'signed'
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [tenantId, paymentIntentId],
     );
     return res.rows[0] ? mapSigningRequestRow(res.rows[0]) : null;
   }

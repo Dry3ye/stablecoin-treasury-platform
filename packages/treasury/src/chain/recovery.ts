@@ -97,9 +97,10 @@ export class BroadcastRecoveryService {
 
     // 2. If intent was provisionally 'included' and receipt vanished, a chain reorg occurred!
     if (intent.status === 'included') {
+      const includedAttempt = attempts.find((a) => a.status === 'included') ?? attempts[0]!;
       return this.handleReorg({
         intent,
-        attempt: attempts[0]!,
+        attempt: includedAttempt,
       });
     }
 
@@ -262,7 +263,7 @@ export class BroadcastRecoveryService {
         );
         const locked = mapPaymentIntentRow(lockedRes.rows[0] as never);
 
-        await this.reverseExistingProvisionalIfNeeded(tx, locked, params.attempt.txHash);
+        await this.reverseExistingProvisionalIfNeeded(tx, locked);
         await this.nonceCoordinator.confirmNonceLease(tx, locked.tenantId, locked.id);
 
         const baRes = await tx.query<Record<string, unknown>>(
@@ -350,8 +351,8 @@ export class BroadcastRecoveryService {
             postingTier: 'provisional',
             referenceType: 'payment_intent',
             referenceId: locked.id,
-            description: `Provisional outbound inclusion for ${locked.id} (${params.attempt.txHash})`,
-            idempotencyKey: `provisional-include:${locked.id}:${params.attempt.txHash}`,
+            description: `Provisional outbound inclusion for ${locked.id} (${params.attempt.txHash} @ ${params.receipt.blockHash})`,
+            idempotencyKey: `provisional-include:${locked.id}:${params.attempt.txHash}:${params.receipt.blockHash}`,
             lines: [
               {
                 accountId: accounts.provisionalClearingAccount.id,
@@ -370,6 +371,14 @@ export class BroadcastRecoveryService {
             ],
           },
           tx,
+        );
+
+        await tx.query(
+          `UPDATE broadcast_attempts
+           SET status = 'replaced', updated_at = NOW()
+           WHERE tenant_id = $1 AND payment_intent_id = $2 AND id <> $3
+             AND status NOT IN ('replaced', 'dropped', 'reverted', 'finalized')`,
+          [locked.tenantId, locked.id, params.attempt.id],
         );
 
         const baRes = await tx.query<Record<string, unknown>>(
@@ -492,7 +501,7 @@ export class BroadcastRecoveryService {
       );
 
       // Compensate any earlier provisional hold cleanly before posting finalized settlement.
-      await this.reverseExistingProvisionalIfNeeded(tx, locked, params.attempt.txHash);
+      await this.reverseExistingProvisionalIfNeeded(tx, locked);
 
       await this.ledgerService.postJournalEntry(
         {
@@ -525,6 +534,14 @@ export class BroadcastRecoveryService {
       );
 
       await this.nonceCoordinator.confirmNonceLease(tx, locked.tenantId, locked.id);
+
+      await tx.query(
+        `UPDATE broadcast_attempts
+         SET status = 'replaced', updated_at = NOW()
+         WHERE tenant_id = $1 AND payment_intent_id = $2 AND id <> $3
+           AND status NOT IN ('replaced', 'dropped', 'reverted', 'finalized')`,
+        [locked.tenantId, locked.id, params.attempt.id],
+      );
 
       const baRes = await tx.query<Record<string, unknown>>(
         `UPDATE broadcast_attempts
@@ -585,7 +602,7 @@ export class BroadcastRecoveryService {
       const locked = mapPaymentIntentRow(lockedRes.rows[0] as never);
       assertValidPaymentTransition(locked.status, 'reorged');
 
-      await this.reverseExistingProvisionalIfNeeded(tx, locked, params.attempt.txHash);
+      await this.reverseExistingProvisionalIfNeeded(tx, locked);
 
       const baRes = await tx.query<Record<string, unknown>>(
         `UPDATE broadcast_attempts
@@ -625,28 +642,36 @@ export class BroadcastRecoveryService {
   private async reverseExistingProvisionalIfNeeded(
     tx: DatabaseTransaction,
     intent: PaymentIntent,
-    txHash: string,
   ): Promise<void> {
-    const provisional = await this.ledgerService.getJournalEntryByIdempotencyKey(
-      intent.tenantId,
-      `provisional-include:${intent.id}:${txHash}`,
-      tx,
+    const unreversedRes = await tx.query<{ id: string }>(
+      `SELECT je.id
+       FROM journal_entries je
+       WHERE je.tenant_id = $1
+         AND je.posting_tier = 'provisional'
+         AND je.reference_type = 'payment_intent'
+         AND je.reference_id = $2
+         AND je.reverses_entry_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM journal_entries rev
+           WHERE rev.reverses_entry_id = je.id
+         )
+       ORDER BY je.created_at ASC`,
+      [intent.tenantId, intent.id],
     );
-    if (!provisional) {
-      return;
-    }
 
-    await this.ledgerService.reverseJournalEntry(
-      {
-        tenantId: intent.tenantId,
-        entryId: provisional.id,
-        idempotencyKey: `provisional-reversal:${intent.id}:${txHash}`,
-        referenceType: 'payment_intent',
-        referenceId: intent.id,
-        description: `Compensating reversal of provisional entry ${provisional.id} for ${intent.id}`,
-      },
-      tx,
-    );
+    for (const row of unreversedRes.rows) {
+      await this.ledgerService.reverseJournalEntry(
+        {
+          tenantId: intent.tenantId,
+          entryId: row.id,
+          idempotencyKey: `provisional-reversal-of:${row.id}`,
+          referenceType: 'payment_intent',
+          referenceId: intent.id,
+          description: `Compensating reversal of provisional entry ${row.id} for ${intent.id}`,
+        },
+        tx,
+      );
+    }
   }
 
   private assertMatchingTransferLog(

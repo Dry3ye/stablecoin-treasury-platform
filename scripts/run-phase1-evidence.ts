@@ -19,7 +19,13 @@ import {
   PaymentIntentService,
   PgliteDatabaseClient,
   runMigrations,
+  type DatabaseClient,
 } from '@stp/treasury';
+import {
+  startRealPostgresCluster,
+  type IsolatedPostgresDatabase,
+  type RealPostgresCluster,
+} from '../tests/helpers/postgres-harness.js';
 
 const DEPLOYER_TEST_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' as const;
@@ -78,8 +84,29 @@ async function main() {
   const fixturePath = resolve(process.cwd(), 'tests/fixtures/phase1-scenarios.v1.json');
   const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as Fixture;
 
-  const db = await PgliteDatabaseClient.create();
-  await runMigrations(db);
+  const useRealPostgres =
+    process.argv.includes('--postgres') ||
+    process.env.PHASE1_EVIDENCE_DB === 'postgres' ||
+    Boolean(process.env.DATABASE_URL?.trim());
+
+  let db: DatabaseClient;
+  let pgCluster: RealPostgresCluster | null = null;
+  let pgIso: IsolatedPostgresDatabase | null = null;
+  let databaseEngine: 'pglite' | 'postgresql-embedded' | 'postgresql-external' = 'pglite';
+
+  if (useRealPostgres) {
+    pgCluster = await startRealPostgresCluster();
+    pgIso = await pgCluster.createIsolatedDatabase({ migrate: true });
+    db = pgIso.db;
+    databaseEngine = pgCluster.mode === 'external_postgres' ? 'postgresql-external' : 'postgresql-embedded';
+  } else {
+    const pglite = await PgliteDatabaseClient.create();
+    await runMigrations(pglite);
+    db = pglite;
+  }
+
+  const versionRes = await db.query<{ version: string }>(`SELECT version() AS version`);
+  const postgresVersion = versionRes.rows[0]?.version ?? 'unknown';
 
   const chain = await LocalEvmChain.start({
     chainId: fixture.chainId,
@@ -325,6 +352,8 @@ async function main() {
       tokenDecimals: fixture.token.decimals,
       finalityConfirmations: fixture.token.finalityConfirmations,
       databaseDialect: db.dialect,
+      databaseEngine,
+      postgresVersion,
       evmRuntime: '@nomicfoundation/edr',
     },
     summary: {
@@ -347,7 +376,12 @@ async function main() {
   };
 
   console.log(JSON.stringify(report, null, 2));
-  await db.close();
+  if (pgCluster) {
+    await pgIso?.close();
+    await pgCluster.stop();
+  } else {
+    await db.close();
+  }
 
   if (
     failedCount > 0 ||

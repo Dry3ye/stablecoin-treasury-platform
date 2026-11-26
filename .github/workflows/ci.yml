@@ -1,0 +1,61 @@
+name: Phase 1 Verification CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify-phase1:
+    name: Typecheck, PGlite & Real PostgreSQL 16 Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: stp_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d stp_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile Solidity contracts and check determinism
+        run: npm run build:contracts
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run PGlite integration suite
+        run: npm run test:pglite
+
+      - name: Run real PostgreSQL 16 integration, concurrency, crash, constraint & reorg suite
+        env:
+          DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/stp_ci
+        run: npm run test:postgres
+
+      - name: Run Phase 1 scenario evaluation on PGlite
+        run: npm run evidence:phase1
+
+      - name: Run Phase 1 scenario evaluation on real PostgreSQL 16
+        env:
+          DATABASE_URL: postgresql://postgres:postgres_ci_password@127.0.0.1:5432/stp_ci
+        run: npm run evidence:phase1:postgres
