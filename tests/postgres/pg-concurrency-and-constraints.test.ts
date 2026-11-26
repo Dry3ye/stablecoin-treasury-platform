@@ -66,6 +66,7 @@ describe('Real PostgreSQL: migrations, multi-connection concurrency, and SQL con
     expect(migRes.rows.map((r) => r.version)).toEqual([
       '001_phase1_foundation.sql',
       '002_cross_tenant_hardening.sql',
+      '003_phase2_auth_and_worker_queue.sql',
     ]);
 
     // Hold two concurrent explicit transactions so two distinct PostgreSQL backend PIDs are active simultaneously

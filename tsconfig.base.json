@@ -17,7 +17,9 @@
     "baseUrl": ".",
     "paths": {
       "@stp/contracts": ["packages/contracts/src/index.ts"],
-      "@stp/treasury": ["packages/treasury/src/index.ts"]
+      "@stp/treasury": ["packages/treasury/src/index.ts"],
+      "@stp/worker": ["services/worker/src/index.ts"],
+      "@stp/api": ["services/api/src/index.ts"]
     }
   }
 }

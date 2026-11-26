@@ -65,6 +65,7 @@ export const CreatePaymentIntentInputSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }),
   createdBy: z.string().min(1),
   idempotencyKey: z.string().min(1).max(255),
+  autoSubmitForApproval: z.boolean().optional(),
 });
 
 export type CreatePaymentIntentInput = z.input<typeof CreatePaymentIntentInputSchema>;
@@ -116,6 +117,7 @@ export const ApprovePaymentIntentInputSchema = z.object({
   approverId: z.string().min(1),
   expectedPayloadDigest: z.string().length(64),
   expectedVersion: z.number().int().positive(),
+  idempotencyKey: z.string().min(1).max(255).optional(),
 });
 
 export type ApprovePaymentIntentInput = z.input<typeof ApprovePaymentIntentInputSchema>;
