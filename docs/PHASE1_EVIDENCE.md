@@ -76,6 +76,7 @@ Per-scenario outcomes (identical across both PGlite and PostgreSQL 16):
 `.github/workflows/ci.yml` runs on `push` to `main` and all `pull_request` events:
 - Services: `postgres:16-alpine` exposed on `127.0.0.1:5432` with healthcheck (`pg_isready`).
 - Steps: contract build -> `npm run typecheck` -> `npm run test:pglite` -> `npm run test:postgres` (against `DATABASE_URL`) -> `npm run evidence:phase1` -> `npm run evidence:phase1:postgres` (against `DATABASE_URL`).
+- Executed on PR #2 against `postgres:16-alpine` (run `45823925896`, all steps passed in `1m34s`).
 
 ---
 
@@ -88,7 +89,7 @@ The following boundaries and limitations remain intentionally unresolved at the 
 3. **Hook-injected crash simulation vs. OS `SIGKILL`**: The 4-stage crash tests inject deterministic exceptions at exact persistence/RPC boundaries and restart using fresh `PgDatabaseClient` pools and service instances reading strictly from PostgreSQL, rather than killing separate OS worker processes mid-syscall via `SIGKILL`.
 4. **No autonomous scheduler loop yet**: Recovery requires explicit invocation of `PaymentBroadcaster.recoverCrashedSubmission` or `BroadcastRecoveryService.reconcilePaymentIntent`; durable outbox/reconciliation worker scheduling is deferred to Phase 2 (`services/worker/`).
 5. **Per-tenant wallet address ownership constraint**: Migration `002_cross_tenant_hardening.sql` binds `(tenant_id, signer_address)` on `nonce_leases` and `signing_requests` to `wallets(tenant_id, address)`. Two distinct tenants cannot share a single pooled omnibus EOA unless that constraint is explicitly relaxed in a future migration.
-6. **Hosted CI execution pending PR trigger**: Local verification exercised both `embedded-postgres` (`PostgreSQL 16.16`) and an external local TCP daemon via `DATABASE_URL`; GitHub Actions execution against the `postgres:16-alpine` container triggers when the PR is pushed and verified on GitHub.
+6. **Live networks and real funds disabled**: Only local `chainId: 31337` is configured and tested; production network routing, gas management under real fee markets, and custody/signing operations remain disabled until Phases 3–4.
 
 ---
 
