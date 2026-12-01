@@ -30,6 +30,7 @@ import {
   WorkerJobQueue,
 } from '@stp/worker';
 import { createTreasuryApiServer, type RunningTreasuryApiServer } from '@stp/api';
+import { expireWorkerLease } from '../helpers/worker-lease.js';
 
 const DEPLOYER_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' as const;
@@ -730,7 +731,6 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
       paymentService: env.paymentService,
       broadcaster: env.broadcaster,
       recovery: env.recovery,
-      leaseDurationMs: 60,
       beforeCompleteSubmissionHook: async () => {
         throw new SimulatedWorkerTerminationError('after_broadcast_before_job_complete');
       },
@@ -743,8 +743,7 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
     expect(jobAfterCrash?.status).toBe('claimed');
     expect((await env.paymentService.getPaymentIntent('tenant_alpha', crashItem.intentId)).status).toBe('submitted');
 
-    // Wait for lease expiration and run surviving worker
-    await new Promise((r) => setTimeout(r, 85));
+    await expireWorkerLease(env.db, crashItem.jobId, crashingWorker.workerId);
     const recoveryWorker = new TreasuryWorker({
       workerId: 'worker_recover',
       queue: env.jobQueue,
@@ -1106,7 +1105,6 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
       paymentService: env.paymentService,
       broadcaster: env.broadcaster,
       recovery: env.recovery,
-      leaseDurationMs: 75,
       enableLeaseHeartbeat: false,
     });
 
@@ -1124,14 +1122,19 @@ describe('Phase 2 E2E (PGlite): HTTP API + Auth + Durable Worker + Local EVM', (
       paymentService: env.paymentService,
       broadcaster: cleanBroadcaster,
       recovery: env.recovery,
-      leaseDurationMs: 250,
       pollIntervalMs: 10,
       reconcilePollDelayMs: 10,
     });
 
     const workerAPromise = workerA.processOnce();
-    await inStall;
+    cleanups.push(async () => {
+      releaseStall();
+      await workerAPromise;
+    });
+    expect(await Promise.race([inStall, workerAPromise])).toBeUndefined();
+    await expireWorkerLease(env.db, s.body.data.job.id, workerA.workerId);
     workerB.start();
+    cleanups.push(() => workerB.stop());
 
     const deadline = Date.now() + 8_000;
     while (Date.now() < deadline) {

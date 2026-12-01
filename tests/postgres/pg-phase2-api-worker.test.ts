@@ -23,6 +23,7 @@ import {
   type IsolatedPostgresDatabase,
   type RealPostgresCluster,
 } from '../helpers/postgres-harness.js';
+import { expireWorkerLease } from '../helpers/worker-lease.js';
 
 const DEPLOYER_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' as const;
@@ -503,7 +504,6 @@ describe('Real PostgreSQL 16: Phase 2 HTTP API, multi-connection workers, and cr
     const crashMid = await queuePayment('crash-mid-sign', RECIPIENT_A);
     const crashMidWorker = makeWorkerStack(env.workerADb, env.rpc, env.signer, {
       workerId: 'pg_crash_mid',
-      leaseDurationMs: 60,
       broadcasterHooks: {
         beforeBroadcastHook: async () => {
           throw new SimulatedWorkerTerminationError('before_broadcast_in_worker');
@@ -514,12 +514,11 @@ describe('Real PostgreSQL 16: Phase 2 HTTP API, multi-connection workers, and cr
     expect((await env.paymentService.getPaymentIntent('tenant_pg', crashMid.intentId)).status).toBe('signed');
     expect((await env.jobQueue.getJobById('tenant_pg', crashMid.jobId))?.status).toBe('claimed');
 
-    await new Promise((r) => setTimeout(r, 85));
+    await expireWorkerLease(env.apiDb, crashMid.jobId, crashMidWorker.workerId);
 
     // Second worker crashes right AFTER broadcasting before marking job complete
     const crashPostRpcWorker = makeWorkerStack(env.workerBDb, env.rpc, env.signer, {
       workerId: 'pg_crash_post_rpc',
-      leaseDurationMs: 60,
       workerHooks: {
         beforeCompleteSubmissionHook: async () => {
           throw new SimulatedWorkerTerminationError('after_rpc_before_job_complete');
@@ -529,7 +528,7 @@ describe('Real PostgreSQL 16: Phase 2 HTTP API, multi-connection workers, and cr
     await expect(crashPostRpcWorker.processOnce()).rejects.toThrow(SimulatedWorkerTerminationError);
     expect((await env.paymentService.getPaymentIntent('tenant_pg', crashMid.intentId)).status).toBe('submitted');
 
-    await new Promise((r) => setTimeout(r, 85));
+    await expireWorkerLease(env.apiDb, crashMid.jobId, crashPostRpcWorker.workerId);
 
     // Third surviving worker reclaims expired lease (attempt 3 of 3) and finishes cleanly with ZERO duplicate transfers!
     const survivorWorker = makeWorkerStack(env.workerADb, env.rpc, env.signer, {

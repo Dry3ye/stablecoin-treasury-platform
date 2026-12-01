@@ -37,6 +37,7 @@ import {
   type IsolatedPostgresDatabase,
   type RealPostgresCluster,
 } from '../helpers/postgres-harness.js';
+import { expireWorkerLease } from '../helpers/worker-lease.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -747,25 +748,26 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
 
     // A. Healthy worker running longer than leaseDurationMs keeps ownership via heartbeat; active Worker B does NOT steal it
     const pHeartbeat = await env.createApproveAndQueue('hb-keepalive', 15_000_000n, RECIPIENT_A);
+    const heartbeatLeaseMs = 1_000;
     const workerBWatcher = makeWorkerStack(env.workerBDb, env.rpc, signer, {
       workerId: 'worker_b_watcher',
-      leaseDurationMs: 90,
       pollIntervalMs: 10,
       reconcilePollDelayMs: 10,
     });
     const workerAHealthy = makeWorkerStack(env.workerADb, env.rpc, signer, {
       workerId: 'worker_a_healthy',
-      leaseDurationMs: 90,
+      leaseDurationMs: heartbeatLeaseMs,
       enableLeaseHeartbeat: true,
-      heartbeatIntervalMs: 25,
+      heartbeatIntervalMs: 100,
       broadcasterHooks: {
         beforeBroadcastHook: async () => {
           workerBWatcher.worker.start();
-          await new Promise((r) => setTimeout(r, 230));
+          await new Promise((r) => setTimeout(r, heartbeatLeaseMs + 100));
         },
       },
     });
 
+    cleanups.push(() => workerBWatcher.worker.stop());
     const healthyTick = await workerAHealthy.worker.processOnce();
     expect(healthyTick.outcome).toBe('submission_completed');
 
@@ -797,7 +799,6 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
 
     const workerAStalled = makeWorkerStack(env.workerADb, env.rpc, signer, {
       workerId: 'worker_a_stalled',
-      leaseDurationMs: 80,
       enableLeaseHeartbeat: false,
       broadcasterHooks: {
         beforeBroadcastHook: async () => {
@@ -809,17 +810,22 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
 
     const workerBActive = makeWorkerStack(env.workerBDb, env.rpc, signer, {
       workerId: 'worker_b_active',
-      leaseDurationMs: 250,
       pollIntervalMs: 10,
       reconcilePollDelayMs: 10,
     });
 
     const sendCallsBeforeB = rpcSpy.getSendRawTxCalls();
     const workerAPromise = workerAStalled.worker.processOnce();
-    await workerAInStall;
+    cleanups.push(async () => {
+      releaseWorkerAStall();
+      await workerAPromise;
+    });
+    expect(await Promise.race([workerAInStall, workerAPromise])).toBeUndefined();
 
-    // Now start active Worker B while Worker A is frozen past leaseDurationMs
+    // Expire Worker A's lease at the stall so Worker B can reclaim it.
+    await expireWorkerLease(env.apiDb, pStalledBroadcast.jobId, workerAStalled.worker.workerId);
     workerBActive.worker.start();
+    cleanups.push(() => workerBActive.worker.stop());
 
     const stallDeadline = Date.now() + 8_000;
     while (Date.now() < stallDeadline) {
@@ -859,7 +865,6 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
 
     const workerAPreSign = makeWorkerStack(env.workerADb, env.rpc, signer, {
       workerId: 'worker_a_presign_stall',
-      leaseDurationMs: 80,
       enableLeaseHeartbeat: false,
       broadcasterHooks: {
         afterNonceReservedHook: async () => {
@@ -870,14 +875,19 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
     });
     const workerBActiveC = makeWorkerStack(env.workerBDb, env.rpc, signer, {
       workerId: 'worker_b_presign_takeover',
-      leaseDurationMs: 250,
       pollIntervalMs: 10,
       reconcilePollDelayMs: 10,
     });
 
     const preSignPromise = workerAPreSign.worker.processOnce();
-    await inSignStall;
+    cleanups.push(async () => {
+      releaseSignStall();
+      await preSignPromise;
+    });
+    expect(await Promise.race([inSignStall, preSignPromise])).toBeUndefined();
+    await expireWorkerLease(env.apiDb, pStalledSign.jobId, workerAPreSign.worker.workerId);
     workerBActiveC.worker.start();
+    cleanups.push(() => workerBActiveC.worker.stop());
 
     const signDeadline = Date.now() + 8_000;
     while (Date.now() < signDeadline) {
@@ -919,7 +929,6 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
 
     const workerAOverlap = makeWorkerStack(env.workerADb, env.rpc, signer, {
       workerId: 'worker_a_overlap',
-      leaseDurationMs: 80,
       enableLeaseHeartbeat: false,
       broadcasterHooks: {
         beforeBroadcastHook: async () => {
@@ -930,7 +939,6 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
     });
     const workerBOverlap = makeWorkerStack(env.workerBDb, env.rpc, signer, {
       workerId: 'worker_b_overlap',
-      leaseDurationMs: 5_000,
       broadcasterHooks: {
         beforeBroadcastHook: async () => {
           enteredBHold();
@@ -940,12 +948,20 @@ describe('Real PostgreSQL 16: Worker & Signer Hardening Regressions', () => {
     });
 
     const aOverlapPromise = workerAOverlap.worker.processOnce();
-    await inAOverlap;
-    await new Promise((r) => setTimeout(r, 120));
+    cleanups.push(async () => {
+      releaseAOverlap();
+      await aOverlapPromise;
+    });
+    expect(await Promise.race([inAOverlap, aOverlapPromise])).toBeUndefined();
+    await expireWorkerLease(env.apiDb, pMidFlightOverlap.jobId, workerAOverlap.worker.workerId);
 
     // Worker B reclaims the expired lease and pauses mid-flight before broadcast
     const bOverlapPromise = workerBOverlap.worker.processOnce();
-    await inBHold;
+    cleanups.push(async () => {
+      releaseBHold();
+      await bOverlapPromise;
+    });
+    expect(await Promise.race([inBHold, bOverlapPromise])).toBeUndefined();
 
     const midClaimJob = await env.jobQueue.getJobById('tenant_pg', pMidFlightOverlap.jobId);
     expect(midClaimJob?.status).toBe('claimed');
